@@ -13,6 +13,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/queue.h"
+#include "freertos/semphr.h"
 #include "driver/gpio.h"
 #include "driver/i2c.h"
 #include "driver/i2s_std.h"
@@ -30,6 +31,7 @@
 #define PIN_I2S_DOUT    GPIO_NUM_6
 #define PIN_I2S_WS      GPIO_NUM_7
 #define I2S_SAMPLE_RATE 48000
+#define AUDIO_NOTE_TEST_ONLY 1
 
 // --- I2C BUS CHUNG (PI4IOE5V6416 & ES8388) ---
 #define I2C_PORT_NUM    I2C_NUM_0
@@ -49,6 +51,15 @@ static uint8_t s_es8388_addr = 0x10;
 static bool s_es8388_ready = false;
 static bool s_es8388_inited = false;
 static gpio_num_t s_mclk_pin = PIN_I2S_MCLK;
+static SemaphoreHandle_t s_i2c_mutex = NULL;
+
+static inline bool i2c_lock(uint32_t timeout_ms = 200) {
+    return !s_i2c_mutex || (xSemaphoreTakeRecursive(s_i2c_mutex, pdMS_TO_TICKS(timeout_ms)) == pdTRUE);
+}
+
+static inline void i2c_unlock(void) {
+    if (s_i2c_mutex) xSemaphoreGiveRecursive(s_i2c_mutex);
+}
 
 static i2s_chan_handle_t s_tx_handle = NULL;
 static uint8_t fb[NUM_ICS][NUM_ROWS_PER_IC];
@@ -86,8 +97,10 @@ static const int16_t SINE_TABLE[256] = {
 // ============================================================================
 static esp_err_t i2c_write_byte(uint8_t reg, uint8_t val) {
     if (!s_i2c_ready) return ESP_FAIL;
+    if (!i2c_lock()) return ESP_ERR_TIMEOUT;
     uint8_t buf[2] = {reg, val};
     esp_err_t err = i2c_master_write_to_device(I2C_PORT_NUM, s_i2c_addr, buf, 2, pdMS_TO_TICKS(30));
+    i2c_unlock();
     if (err != ESP_OK) {
         static int s_pi_errs = 0;
         if (s_pi_errs < 5) {
@@ -100,8 +113,10 @@ static esp_err_t i2c_write_byte(uint8_t reg, uint8_t val) {
 
 static esp_err_t es8388_write_reg(uint8_t reg, uint8_t val) {
     if (!s_es8388_ready) return ESP_FAIL;
+    if (!i2c_lock()) return ESP_ERR_TIMEOUT;
     uint8_t buf[2] = {reg, val};
     esp_err_t err = i2c_master_write_to_device(I2C_PORT_NUM, s_es8388_addr, buf, 2, pdMS_TO_TICKS(50));
+    i2c_unlock();
     if (err != ESP_OK) {
         LOG_DIRECT("[ES8388] Loi ghi thanh ghi 0x%02X=0x%02X (%s)\r\n", reg, val, esp_err_to_name(err));
     }
@@ -110,7 +125,10 @@ static esp_err_t es8388_write_reg(uint8_t reg, uint8_t val) {
 
 static esp_err_t es8388_read_reg(uint8_t reg, uint8_t *val) {
     if (!s_es8388_ready || !val) return ESP_FAIL;
-    return i2c_master_write_read_device(I2C_PORT_NUM, s_es8388_addr, &reg, 1, val, 1, pdMS_TO_TICKS(50));
+    if (!i2c_lock()) return ESP_ERR_TIMEOUT;
+    esp_err_t err = i2c_master_write_read_device(I2C_PORT_NUM, s_es8388_addr, &reg, 1, val, 1, pdMS_TO_TICKS(50));
+    i2c_unlock();
+    return err;
 }
 
 static inline void cs_select(uint8_t ic_idx) {
@@ -210,12 +228,14 @@ static void init_ht16d35a(uint8_t ic_idx) {
 }
 
 static bool probe_i2c_addr(uint8_t addr) {
+    if (!i2c_lock()) return false;
     i2c_cmd_handle_t cmd = i2c_cmd_link_create();
     i2c_master_start(cmd);
     i2c_master_write_byte(cmd, (addr << 1) | I2C_MASTER_WRITE, true);
     i2c_master_stop(cmd);
     esp_err_t ret = i2c_master_cmd_begin(I2C_PORT_NUM, cmd, pdMS_TO_TICKS(40));
     i2c_cmd_link_delete(cmd);
+    i2c_unlock();
     return (ret == ESP_OK);
 }
 
@@ -298,12 +318,14 @@ static void i2c_bus_recover(gpio_num_t sda, gpio_num_t scl) {
 }
 
 static void scan_and_init_i2c(void) {
+    if (!i2c_lock(500)) return;
     i2c_bus_recover(GPIO_NUM_20, GPIO_NUM_21);
-    if (try_i2c_pair(GPIO_NUM_20, GPIO_NUM_21) && s_i2c_ready) goto init_chip;
-    LOG_DIRECT("[I2C] Dang cho ket noi chip PI4IOE5V6416 / ES8388...\r\n");
-    return;
+    if (!try_i2c_pair(GPIO_NUM_20, GPIO_NUM_21) || !s_i2c_ready) {
+        LOG_DIRECT("[I2C] Dang cho ket noi chip PI4IOE5V6416 / ES8388...\r\n");
+        i2c_unlock();
+        return;
+    }
 
-init_chip:
     s_port0_state = 0xFF;
     i2c_write_byte(0x02, s_port0_state); // Output Port 0 = 0xFF (CS1..CS4 HIGH)
     i2c_write_byte(0x03, 0xFF);         // Output Port 1 = 0xFF
@@ -311,6 +333,7 @@ init_chip:
     i2c_write_byte(0x07, 0x00);         // Config Port 1: OUTPUT
     i2c_write_byte(0x4F, 0x00);         // Push-Pull output
     LOG_DIRECT("[I2C] Cau hinh PI4IOE5V6416 Port 0 lam CS1..CS4 thanh cong!\r\n");
+    i2c_unlock();
 }
 
 // ============================================================================
@@ -326,8 +349,8 @@ static bool init_i2s(void) {
     gpio_reset_pin(PIN_I2S_WS);
 
     i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_AUTO, I2S_ROLE_MASTER);
-    chan_cfg.dma_desc_num = 8;
-    chan_cfg.dma_frame_num = 256;
+    chan_cfg.dma_desc_num = 6;
+    chan_cfg.dma_frame_num = 128;
     chan_cfg.auto_clear = true;
     esp_err_t ret = i2s_new_channel(&chan_cfg, &s_tx_handle, NULL);
     if (ret != ESP_OK) {
@@ -359,9 +382,13 @@ static bool init_i2s(void) {
     }
 
     int16_t zeros[256] = {0};
-    size_t preloaded = 0;
-    esp_err_t pret = i2s_channel_preload_data(s_tx_handle, zeros, sizeof(zeros), &preloaded);
-    LOG_DIRECT("[I2S] Preload DMA: %s (bytes=%u)\r\n", esp_err_to_name(pret), (unsigned)preloaded);
+    size_t preloaded = sizeof(zeros);
+    int preload_cnt = 0;
+    while (preloaded == sizeof(zeros) && preload_cnt < 16) {
+        if (i2s_channel_preload_data(s_tx_handle, zeros, sizeof(zeros), &preloaded) != ESP_OK) break;
+        preload_cnt++;
+    }
+    LOG_DIRECT("[I2S] Preload DMA xong (%d chunks)\r\n", preload_cnt);
 
     ret = i2s_channel_enable(s_tx_handle);
     if (ret != ESP_OK) {
@@ -372,7 +399,7 @@ static bool init_i2s(void) {
     // Bom du lieu im lang bang timeout_ms=1000ms (IDF v5.1 tinh bang ms, khong phai ticks)
     size_t written = 0;
     bool warmup_ok = true;
-    for (int i = 0; i < 16; i++) {
+    for (int i = 0; i < 8; i++) {
         esp_err_t wret = i2s_channel_write(s_tx_handle, zeros, sizeof(zeros), &written, 1000);
         if (wret != ESP_OK) {
             LOG_DIRECT("[I2S] LOI warmup write #%d: %s (written=%u)\r\n",
@@ -402,49 +429,59 @@ static bool init_es8388(void) {
         return false;
     }
 
-    LOG_DIRECT("[ES8388] Khoi tao chip DAC tai dia chi 0x%02X (chuan ESP-ADF + tat DLL noi)...\r\n", s_es8388_addr);
+    LOG_DIRECT("[ES8388] Khoi tao chip DAC tai dia chi 0x%02X (EnRef=1, Ibias ON, DLL off)...\r\n", s_es8388_addr);
 
-    // 1. Mute & tat dau ra truoc khi cau hinh (theo espressif/esp-adf es8388.c)
-    es8388_write_reg(0x19, 0x04); // DACCONTROL3: Mute DAC
-    es8388_write_reg(0x04, 0xC0); // DACPOWER: Tam tat DAC & OUT1/OUT2
-    es8388_write_reg(0x01, 0x50); // CONTROL2: Cau hinh bias/Vref chuan Espressif (thay cho 0x00)
-    es8388_write_reg(0x02, 0x00); // CHIPPOWER: Power up khoi chinh
+    // 1. Mute (kem SoftRamp) & tat dau ra, giu DEM/STM o trang thai reset trong luc cau hinh
+    es8388_write_reg(0x19, 0x24); // DACCONTROL3: DACSoftRamp=1, DACMute=1
+    es8388_write_reg(0x04, 0xC0); // DACPOWER: Power down DAC L/R & tat LOUT1/ROUT1/LOUT2/ROUT2
+    es8388_write_reg(0x02, 0xF3); // CHIPPOWER: Reset/stop ADC & DAC state machines
 
-    // 2. Tat DLL noi (fix bat buoc cua Espressif cho MCLK/Fs khong dung APLL nhu ESP32-C3)
+    // 2. Bat EnRef=1 & Ibias day du (PdnIbiasgen=0), nap nhanh tu VMID qua 50kOhm
+    es8388_write_reg(0x00, 0x05); // CONTROL1: EnRef=1 (0x04), VMIDSEL=01 (50k fast charge)
+    es8388_write_reg(0x01, 0x00); // CONTROL2: Normal VrefBuf, PdnAna=0, PdnIbiasgen=0, PdnVrefbuf=0
+    es8388_write_reg(0x07, 0x7C); // ANAVOLMANAG: Default
+
+    // 3. Tat DLL noi (khuyen nghi Espressif khi MCLK tu PLL chia le tren chip khong co APLL)
     es8388_write_reg(0x35, 0xA0);
     es8388_write_reg(0x37, 0xD0);
     es8388_write_reg(0x39, 0xD0);
 
-    // 3. I2S Slave Mode 16-bit Philips, Single Speed 256*Fs
-    es8388_write_reg(0x08, 0x00); // MASTERMODE: Slave Mode (ESP32-C3 cap MCLK, BCLK, WS)
-    es8388_write_reg(0x00, 0x12); // CONTROL1: SameFs=1, VMIDSEL=10 (500k normal, chuan esp-adf)
-    es8388_write_reg(0x03, 0xFF); // ADCPOWER: Power down ADC (chi dung DAC phat nhac)
+    // 4. Cau hinh I2S Slave 16-bit Philips, 256*Fs dong bo cho ca ADC & DAC (do dung slrck=1)
+    es8388_write_reg(0x08, 0x00); // MASTERMODE: Slave mode
+    es8388_write_reg(0x0C, 0x0C); // ADCCONTROL4: 16-bit Philips I2S
+    es8388_write_reg(0x0D, 0x02); // ADCCONTROL5: Single Speed 256*Fs
+    es8388_write_reg(0x10, 0xC0); // ADCCONTROL8: Mute Left ADC (-96dB)
+    es8388_write_reg(0x11, 0xC0); // ADCCONTROL9: Mute Right ADC (-96dB)
+    es8388_write_reg(0x03, 0xFF); // ADCPOWER: Tat khoi analog ADC/MicBias de tiet kiem dong tren 3.2V
     es8388_write_reg(0x17, 0x18); // DACCONTROL1: 16-bit Philips I2S
-    es8388_write_reg(0x18, 0x02); // DACCONTROL2: 256*Fs Single Speed
+    es8388_write_reg(0x18, 0x02); // DACCONTROL2: Single Speed 256*Fs
+    es8388_write_reg(0x1C, 0x08); // DACCONTROL6: Deemph=OFF, ClickFree=1
+    es8388_write_reg(0x1D, 0x00); // DACCONTROL7: Normal stereo scale
+    es8388_write_reg(0x2B, 0x80); // DACCONTROL21: slrck=1 (dung chung LRCK)
+    es8388_write_reg(0x2D, 0x00); // DACCONTROL23: VROI=0 (1.5k), ROUT2INV=0
 
-    // 4. Dinh tuyen DAC -> Output Mixer (chi lay DAC, tat bypass analog)
+    // 5. Cau hinh Output Mixer: chi lay DAC L->L va R->R, khoa tat ca duong xuyen kenh/bypass
     es8388_write_reg(0x26, 0x00); // DACCONTROL16
-    es8388_write_reg(0x27, 0x90); // DACCONTROL17: Left DAC -> Left Mixer (0dB)
-    es8388_write_reg(0x2A, 0x90); // DACCONTROL20: Right DAC -> Right Mixer (0dB)
-    es8388_write_reg(0x2B, 0x80); // DACCONTROL21: slrck=1 (ADC & DAC dung chung LRCK)
-    es8388_write_reg(0x2D, 0x00); // DACCONTROL23: VROI = 0
+    es8388_write_reg(0x27, 0x90); // DACCONTROL17: LD2LO=1, LI2LO=0
+    es8388_write_reg(0x28, 0x38); // DACCONTROL18: RD2LO=0, RI2LO=0
+    es8388_write_reg(0x29, 0x38); // DACCONTROL19: LD2RO=0, LI2RO=0
+    es8388_write_reg(0x2A, 0x90); // DACCONTROL20: RD2RO=1, RI2RO=0
 
-    // 5. Khoi dong lai State Machine SAU khi cau hinh 0x2B (chuan es8388_start trong esp-adf)
-    es8388_write_reg(0x02, 0xF0);
-    es8388_write_reg(0x02, 0x00);
+    // 6. Co dinh Digital 0dB & Analog Output -12dB (0x16) an toan cho PAM8403 (+24dB @ 3.2V)
+    es8388_write_reg(0x1A, 0x00); // LDACVOL = 0dB
+    es8388_write_reg(0x1B, 0x00); // RDACVOL = 0dB
+    es8388_write_reg(0x2E, 0x16); // LOUT1VOL = -12dB
+    es8388_write_reg(0x2F, 0x16); // ROUT1VOL = -12dB
+    es8388_write_reg(0x30, 0x16); // LOUT2VOL = -12dB
+    es8388_write_reg(0x31, 0x16); // ROUT2VOL = -12dB
 
-    // 6. Muc analog -12dB (0x16) giu tin hieu sach truoc tang PAM8403 24dB tren nguon 3.2V
-    es8388_write_reg(0x1A, 0x00); // DACCONTROL4: Left Digital Volume = 0dB
-    es8388_write_reg(0x1B, 0x00); // DACCONTROL5: Right Digital Volume = 0dB
-    es8388_write_reg(0x2E, 0x16); // LOUT1VOL (-12dB)
-    es8388_write_reg(0x2F, 0x16); // ROUT1VOL (-12dB)
-    es8388_write_reg(0x30, 0x16); // LOUT2VOL (-12dB)
-    es8388_write_reg(0x31, 0x16); // ROUT2VOL (-12dB)
-
-    // 7. Cho tu VMID nap on dinh 150ms ROI MOI MO OUT1/OUT2 & Unmute
-    vTaskDelay(pdMS_TO_TICKS(150));
+    // 7. Khoi dong State Machine, cho tu VMID on dinh 180ms roi moi mo DAC/OUT & Soft-Unmute
+    es8388_write_reg(0x02, 0x00); // Power UP DAC Vref, DLL/clock & State Machine
+    vTaskDelay(pdMS_TO_TICKS(180));
+    es8388_write_reg(0x00, 0x15); // SameFs=1 (0x10) | EnRef=1 (0x04) | VMIDSEL=50k (0x01)
     es8388_write_reg(0x04, 0x3C); // DAC L/R ON + OUT1/OUT2 ON
-    es8388_write_reg(0x19, 0x00); // Unmute DAC!
+    vTaskDelay(pdMS_TO_TICKS(20));
+    es8388_write_reg(0x19, 0x20); // Unmute DAC voi DACSoftRamp=1 (DACMute bit2 = 0)
 
     // 8. Doc nguoc thanh ghi de xac minh ES8388
     uint8_t r00 = 0, r01 = 0, r02 = 0, r04 = 0, r17 = 0, r18 = 0, r19 = 0, r27 = 0, r2b = 0, r2e = 0, r30 = 0, r35 = 0;
@@ -477,17 +514,19 @@ static bool init_es8388(void) {
 
 static void check_es8388_health(const char *tag) {
     if (!s_es8388_ready) return;
-    uint8_t r00 = 0, r02 = 0, r04 = 0, r19 = 0;
+    uint8_t r00 = 0, r01 = 0, r02 = 0, r04 = 0, r19 = 0;
     esp_err_t e0 = es8388_read_reg(0x00, &r00);
     esp_err_t e1 = es8388_read_reg(0x04, &r04);
+    es8388_read_reg(0x01, &r01);
     es8388_read_reg(0x02, &r02);
     es8388_read_reg(0x19, &r19);
     if (e0 != ESP_OK || e1 != ESP_OK) {
         LOG_DIRECT("[ES8388 Health @%s] Loi doc I2C!\r\n", tag);
         return;
     }
-    LOG_DIRECT("[ES8388 Health @%s] R00=0x%02X R02=0x%02X R04=0x%02X R19=0x%02X\r\n", tag, r00, r02, r04, r19);
-    if (r04 != 0x3C || (r00 & 0x03) == 0 || r19 != 0x00) {
+    LOG_DIRECT("[ES8388 Health @%s] R00=0x%02X R01=0x%02X R02=0x%02X R04=0x%02X R19=0x%02X\r\n",
+               tag, r00, r01, r02, r04, r19);
+    if (r04 != 0x3C || (r00 & 0x04) == 0 || (r19 & 0x04) != 0) {
         LOG_DIRECT("[ES8388] CANH BAO: Chip bi reset/sut ap! Dang khoi tao lai...\r\n");
         init_es8388();
     }
@@ -511,10 +550,12 @@ typedef enum {
 } sound_effect_t;
 
 static QueueHandle_t s_sound_queue = NULL;
+static volatile bool s_abort_sfx = false;
 
-static void trigger_sound(sound_effect_t sfx) {
+static inline void trigger_sound(sound_effect_t sfx) {
     if (s_sound_queue) {
-        xQueueSend(s_sound_queue, &sfx, 0);
+        s_abort_sfx = true;
+        xQueueOverwrite(s_sound_queue, &sfx); // Queue length MUST be 1 for xQueueOverwrite!
     }
 }
 
@@ -526,7 +567,7 @@ static void play_silence(uint16_t duration_ms) {
     int total_samples = (I2S_SAMPLE_RATE * duration_ms) / 1000;
     int16_t zeros[128 * 2] = {0};
     int samples_left = total_samples;
-    while (samples_left > 0) {
+    while (samples_left > 0 && !s_abort_sfx) {
         int chunk = (samples_left > 128) ? 128 : samples_left;
         size_t written = 0;
         if (i2s_channel_write(s_tx_handle, zeros, chunk * sizeof(int16_t) * 2, &written, 1000) != ESP_OK) {
@@ -536,37 +577,62 @@ static void play_silence(uint16_t duration_ms) {
     }
 }
 
-static void play_tone(uint16_t freq, uint16_t duration_ms, int16_t volume) {
-    if (!s_tx_handle || freq == 0) {
+static inline int16_t sine_lookup_interp(uint32_t phase32) {
+    uint8_t idx = (uint8_t)(phase32 >> 24);
+    uint8_t frac = (uint8_t)((phase32 >> 16) & 0xFF);
+    int32_t s0 = SINE_TABLE[idx];
+    int32_t s1 = SINE_TABLE[(uint8_t)(idx + 1)];
+    return (int16_t)(s0 + (((s1 - s0) * frac) >> 8));
+}
+
+// Am sac nhac cu chuan hoa dinh: f + 0.18*cos(2f) + 0.30*sin(3f)
+// Dinh tuyet doi = 0.959 (< 1.0, khong bao gio vuot 32767), RMS cao hon sin thuan +0.87dB
+// va dua nang luong vao vung 1.5-3kHz giup loa nho nghe to, ro not ma khong tang dien ap dinh vao PAM8403.
+static inline int16_t timbre_lookup(uint32_t phase32) {
+    int32_t s1 = sine_lookup_interp(phase32);
+    int32_t s2 = sine_lookup_interp((phase32 << 1) + 0x40000000U); // cos(2*wt)
+    int32_t s3 = sine_lookup_interp(phase32 * 3U);                 // sin(3*wt)
+    return (int16_t)((s1 * 256 + s2 * 46 + s3 * 77) >> 8);
+}
+
+static void play_note_ex(uint16_t freq, uint16_t duration_ms, int16_t volume, bool rich_timbre) {
+    if (!s_tx_handle || freq == 0 || duration_ms == 0) {
         vTaskDelay(pdMS_TO_TICKS(duration_ms));
         return;
     }
     int total_samples = (I2S_SAMPLE_RATE * duration_ms) / 1000;
+    if (total_samples < 8) total_samples = 8;
     int16_t buf[128 * 2];
     uint32_t phase = 0;
-    uint32_t phase_step = (uint32_t)(((uint64_t)freq * 65536ULL) / I2S_SAMPLE_RATE);
+    uint32_t phase_step = (uint32_t)(((uint64_t)freq << 32) / I2S_SAMPLE_RATE);
 
-    if (volume > 14000) volume = 14000;
+    if (volume > 13500) volume = 13500;
     int32_t safe_vol = (int32_t)volume;
     int attack_len = I2S_SAMPLE_RATE / 100; // ~10ms fade-in
-    int decay_len  = I2S_SAMPLE_RATE / 65;  // ~15ms fade-out
-    if (attack_len > total_samples / 8) attack_len = total_samples / 8;
-    if (decay_len > total_samples / 4)  decay_len  = total_samples / 4;
+    int decay_len  = I2S_SAMPLE_RATE / 55;  // ~18ms fade-out
+    if (attack_len > total_samples / 6) attack_len = total_samples / 6;
+    if (decay_len > total_samples / 3)  decay_len  = total_samples / 3;
 
     int samples_left = total_samples;
-    while (samples_left > 0) {
+    bool aborted = false;
+    while (samples_left > 0 && !aborted) {
         int chunk = (samples_left > 128) ? 128 : samples_left;
+        bool abort_now = s_abort_sfx;
         for (int i = 0; i < chunk; i++) {
             int current_sample = total_samples - samples_left + i;
+            int rem = samples_left - i - 1;
             int32_t current_vol = safe_vol;
             if (attack_len > 0 && current_sample < attack_len) {
                 current_vol = (safe_vol * current_sample) / attack_len;
-            } else if (decay_len > 0 && (samples_left - i) < decay_len) {
-                current_vol = (safe_vol * (samples_left - i)) / decay_len;
+            } else if (decay_len > 0 && rem < decay_len) {
+                current_vol = (safe_vol * rem) / decay_len;
+            }
+            if (abort_now) {
+                current_vol = (current_vol * (chunk - 1 - i)) / chunk;
             }
 
-            uint8_t table_idx = (phase >> 8) & 0xFF;
-            int16_t sample_val = (int16_t)(((int32_t)SINE_TABLE[table_idx] * current_vol) >> 15);
+            int16_t wave = rich_timbre ? timbre_lookup(phase) : sine_lookup_interp(phase);
+            int16_t sample_val = (int16_t)(((int32_t)wave * current_vol) >> 15);
             buf[i * 2]     = sample_val;
             buf[i * 2 + 1] = sample_val;
             phase += phase_step;
@@ -578,6 +644,65 @@ static void play_tone(uint16_t freq, uint16_t duration_ms, int16_t volume) {
             break;
         }
         samples_left -= chunk;
+        if (abort_now) aborted = true;
+    }
+}
+
+static inline void play_tone(uint16_t freq, uint16_t duration_ms, int16_t volume) {
+    play_note_ex(freq, duration_ms, volume, true);
+}
+
+static void play_sweep(uint16_t f_start, uint16_t f_end, uint16_t duration_ms, int16_t volume) {
+    if (!s_tx_handle || duration_ms == 0) {
+        vTaskDelay(pdMS_TO_TICKS(duration_ms));
+        return;
+    }
+    int total_samples = (I2S_SAMPLE_RATE * duration_ms) / 1000;
+    if (total_samples < 16) total_samples = 16;
+    int16_t buf[128 * 2];
+    uint32_t phase = 0;
+
+    if (volume > 13500) volume = 13500;
+    int32_t safe_vol = (int32_t)volume;
+    int attack_len = I2S_SAMPLE_RATE / 125; // ~8ms
+    int decay_len  = I2S_SAMPLE_RATE / 83;  // ~12ms
+    if (attack_len > total_samples / 6) attack_len = total_samples / 6;
+    if (decay_len > total_samples / 3)  decay_len  = total_samples / 3;
+
+    int samples_left = total_samples;
+    bool aborted = false;
+    while (samples_left > 0 && !aborted) {
+        int chunk = (samples_left > 128) ? 128 : samples_left;
+        bool abort_now = s_abort_sfx;
+        for (int i = 0; i < chunk; i++) {
+            int pos = total_samples - samples_left + i;
+            int rem = samples_left - i - 1;
+            int32_t current_vol = safe_vol;
+            if (attack_len > 0 && pos < attack_len) {
+                current_vol = (safe_vol * pos) / attack_len;
+            } else if (decay_len > 0 && rem < decay_len) {
+                current_vol = (safe_vol * rem) / decay_len;
+            }
+            if (abort_now) {
+                current_vol = (current_vol * (chunk - 1 - i)) / chunk;
+            }
+
+            int32_t freq = (int32_t)f_start + (((int32_t)f_end - (int32_t)f_start) * pos) / total_samples;
+            if (freq < 20) freq = 20;
+            uint32_t step = (uint32_t)(((uint64_t)(uint32_t)freq << 32) / I2S_SAMPLE_RATE);
+            int16_t sample_val = (int16_t)(((int32_t)sine_lookup_interp(phase) * current_vol) >> 15);
+            buf[i * 2]     = sample_val;
+            buf[i * 2 + 1] = sample_val;
+            phase += step;
+        }
+        size_t written = 0;
+        esp_err_t werr = i2s_channel_write(s_tx_handle, buf, chunk * sizeof(int16_t) * 2, &written, 1000);
+        if (werr != ESP_OK) {
+            LOG_DIRECT("[AUDIO] Loi I2S write (sweep): %s\r\n", esp_err_to_name(werr));
+            break;
+        }
+        samples_left -= chunk;
+        if (abort_now) aborted = true;
     }
 }
 
@@ -585,7 +710,7 @@ static void play_startup_jingle(void) {
     // Arpeggio sach: Do-Mi-Sol-Do (C5-E5-G5-C6)
     const uint16_t notes[] = {523, 659, 784, 1046};
     const uint16_t durs[]  = {200, 180, 180, 350};
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < 4 && !s_abort_sfx; i++) {
         play_tone(notes[i], durs[i], 9500);
         play_silence(50);
     }
@@ -594,98 +719,49 @@ static void play_startup_jingle(void) {
 static void play_digit_ding(void) {
     static const uint16_t pentatonic[] = {523, 587, 659, 784, 880, 1046};
     static uint8_t idx = 0;
-    play_tone(pentatonic[idx % 6], 75, 9500);
+    play_tone(pentatonic[idx % 6], 80, 9500);
     idx++;
 }
 
 static void play_heartbeat_sfx(void) {
     // Giu bien do <= 9500 de tranh clip PAM8403 tren nguon 3.2V
-    play_tone(150, 90, 9500);
+    play_note_ex(150, 90, 9500, false);
     play_silence(60);
-    play_tone(110, 110, 9000);
-}
-
-static void play_smiley_sfx(void) {
-    for (int f = 600; f <= 1200; f += 75) {
-        play_tone(f, 20, 9500);
+    if (!s_abort_sfx) {
+        play_note_ex(110, 110, 9000, false);
     }
 }
 
+static void play_smiley_sfx(void) {
+    play_sweep(580, 1220, 160, 9500);
+}
+
 static void play_pacman_sfx(void) {
-    for (int cycle = 0; cycle < 3; cycle++) {
-        for (int f = 380; f <= 750; f += 65) {
-            play_tone(f, 12, 9500);
-        }
-        for (int f = 750; f >= 380; f -= 65) {
-            play_tone(f, 12, 9500);
-        }
+    play_sweep(380, 760, 80, 9000);
+    if (!s_abort_sfx) {
+        play_sweep(760, 380, 80, 9000);
     }
 }
 
 static void play_thunder_sfx(void) {
-    int total_samples = I2S_SAMPLE_RATE * 600 / 1000;
-    int16_t buf[128 * 2];
-    int samples_left = total_samples;
-    uint32_t seed = 12345;
-    int16_t filter = 0;
-
-    while (samples_left > 0) {
-        int chunk = (samples_left > 128) ? 128 : samples_left;
-        int vol = (8500 * samples_left) / total_samples;
-
-        for (int i = 0; i < chunk; i++) {
-            seed = seed * 1103515245 + 12345;
-            int16_t raw_noise = (int16_t)((seed >> 16) & 0x7FFF) - 16384;
-            filter = (filter * 3 + raw_noise) / 4;
-            int16_t val = (int16_t)(((int32_t)filter * vol) / 32768);
-            buf[i * 2]     = val;
-            buf[i * 2 + 1] = val;
-        }
-        size_t written = 0;
-        esp_err_t werr = i2s_channel_write(s_tx_handle, buf, chunk * sizeof(int16_t) * 2, &written, 1000);
-        if (werr != ESP_OK) {
-            LOG_DIRECT("[AUDIO] Loi I2S write (thunder): %s\r\n", esp_err_to_name(werr));
-            break;
-        }
-        samples_left -= chunk;
-    }
+    play_sweep(190, 65, 260, 9500);
 }
 
 static void play_equalizer_melody(void) {
     // Giai dieu not nhac sach: Ode to Joy
     const uint16_t notes[] = {659, 659, 698, 784, 784, 698, 659, 587, 523, 523, 587, 659, 659, 587, 587};
     const uint16_t durs[]  = {240, 240, 240, 240, 240, 240, 240, 240, 240, 240, 240, 240, 340, 140, 440};
-    for (int i = 0; i < 15; i++) {
+    for (int i = 0; i < 15 && !s_abort_sfx; i++) {
         play_tone(notes[i], durs[i], 9500);
         play_silence(40);
     }
 }
 
 static void play_fire_crackles(void) {
-    int total_samples = I2S_SAMPLE_RATE * 500 / 1000;
-    int16_t buf[128 * 2];
-    int samples_left = total_samples;
-    uint32_t seed = 54321;
-    while (samples_left > 0) {
-        int chunk = (samples_left > 128) ? 128 : samples_left;
-        for (int i = 0; i < chunk; i++) {
-            seed = seed * 1664525 + 1013904223;
-            int16_t val = 0;
-            if ((seed & 0xFFF) < 15) {
-                val = (seed & 0x1) ? 7000 : -7000;
-            } else if ((seed & 0xFF) < 35) {
-                val = (int16_t)(((seed & 0x7FF) - 1024) / 2);
-            }
-            buf[i * 2]     = val;
-            buf[i * 2 + 1] = val;
-        }
-        size_t written = 0;
-        esp_err_t werr = i2s_channel_write(s_tx_handle, buf, chunk * sizeof(int16_t) * 2, &written, 1000);
-        if (werr != ESP_OK) {
-            LOG_DIRECT("[AUDIO] Loi I2S write (fire): %s\r\n", esp_err_to_name(werr));
-            break;
-        }
-        samples_left -= chunk;
+    const uint16_t pops[][2] = {{420, 180}, {580, 220}, {480, 160}};
+    for (int i = 0; i < 3 && !s_abort_sfx; i++) {
+        play_sweep(pops[i][0], pops[i][1], 28, 5500);
+        play_silence(95);
     }
 }
 
@@ -693,16 +769,20 @@ static void audio_task(void *pvParameters) {
     sound_effect_t sfx;
     while (1) {
         if (xQueueReceive(s_sound_queue, &sfx, portMAX_DELAY) == pdTRUE) {
+            s_abort_sfx = false;
             switch (sfx) {
-                case SOUND_STARTUP:   play_startup_jingle();  break;
-                case SOUND_DIGIT:     play_digit_ding();      break;
-                case SOUND_HEARTBEAT: play_heartbeat_sfx();   break;
-                case SOUND_SMILEY:    play_smiley_sfx();      break;
-                case SOUND_PACMAN:    play_pacman_sfx();      break;
-                case SOUND_THUNDER:   play_thunder_sfx();     break;
+                case SOUND_STARTUP:   play_startup_jingle();   break;
+                case SOUND_DIGIT:     play_digit_ding();       break;
+                case SOUND_HEARTBEAT: play_heartbeat_sfx();    break;
+                case SOUND_SMILEY:    play_smiley_sfx();       break;
+                case SOUND_PACMAN:    play_pacman_sfx();       break;
+                case SOUND_THUNDER:   play_thunder_sfx();      break;
                 case SOUND_EQUALIZER: play_equalizer_melody(); break;
-                case SOUND_FIRE:      play_fire_crackles();   break;
+                case SOUND_FIRE:      play_fire_crackles();    break;
                 default: break;
+            }
+            if (!s_abort_sfx) {
+                play_silence(8);
             }
         }
     }
@@ -753,6 +833,7 @@ static void draw_char(char c, bool r, bool g, bool b) {
     }
 }
 
+#if !AUDIO_NOTE_TEST_ONLY
 // 1. TEST MÀU TOÀN MÀN HÌNH
 static void test_full_colors(void) {
     LOG_DIRECT(">>> 1. TEST TOAN MAN HINH: RED -> GREEN -> BLUE -> WHITE <<<\r\n");
@@ -773,7 +854,7 @@ static void test_full_colors(void) {
 
     fb_clear();
     for (int y = 0; y < 16; y++) for (int x = 0; x < 16; x++) draw_pixel(x, y, true, true, true);
-    trigger_sound(SOUND_EQUALIZER);
+    trigger_sound(SOUND_STARTUP);
     fb_render(); vTaskDelay(pdMS_TO_TICKS(1000));
 }
 
@@ -1004,6 +1085,7 @@ static void anim_doom_fire(int duration_ms) {
         elapsed += 80;
     }
 }
+#endif // !AUDIO_NOTE_TEST_ONLY
 
 // ============================================================================
 // TASK ĐIỀU KHIỂN CHÍNH
@@ -1054,49 +1136,79 @@ static void display_task(void *pvParameters) {
             }
         }
 
+#if AUDIO_NOTE_TEST_ONLY
         if (round == 0) {
             fb_clear();
             fb_render();
-            LOG_DIRECT("[CAL] LED TAT: 8 not C5..C6 vol=9500 (OUT=0x16, 48kHz, DLL off)\r\n");
+            LOG_DIRECT("[TEST] LED TAT: Phat 8 not Do-Re-Mi-Fa-Sol-La-Si-Do (Am sac nhac cu, vol=9500, OUT=0x16)...\r\n");
             const uint16_t scale8[] = {523, 587, 659, 698, 784, 880, 988, 1046};
             for (int n = 0; n < 8; n++) {
-                play_tone(scale8[n], 280, 9500);
-                play_silence(60);
+                play_note_ex(scale8[n], 300, 9500, true);
+                play_silence(70);
             }
             play_silence(400);
         }
 
         round++;
-        LOG_DIRECT(">>> KIEM TRA AM THANH VONG %lu <<<\r\n", (unsigned long)round);
+        LOG_DIRECT(">>> TEST NOT NHAC SACH VONG %lu <<<\r\n", (unsigned long)round);
 
-        struct CalLevel {
-            char label;
-            bool r, g, b;
-            int16_t vol;
-            const char *desc;
-        };
-        static const CalLevel levels[] = {
-            {'1', false, true,  false,  8500, "Xanh la"},
-            {'2', true,  true,  false, 10500, "Vang"},
-            {'3', false, false, true,  12500, "Xanh duong"},
-        };
-        static const uint16_t chord4[] = {523, 659, 784, 1046};
+        const uint16_t scale8[] = {523, 587, 659, 698, 784, 880, 988, 1046};
 
-        for (int s = 0; s < 3; s++) {
-            fb_clear();
-            draw_char(levels[s].label, levels[s].r, levels[s].g, levels[s].b);
-            fb_render();
-            LOG_DIRECT("[CAL] Muc %c (%s): C5-E5-G5-C6 vol=%d (OUT=0x16, 48kHz)\r\n",
-                       levels[s].label, levels[s].desc, levels[s].vol);
-            for (int n = 0; n < 4; n++) {
-                play_tone(chord4[n], 240, levels[s].vol);
-                play_silence(60);
-            }
-            play_silence(300);
-            vTaskDelay(pdMS_TO_TICKS(500));
+        // Muc 1: Xanh la - Sin thuan 16-bit noi suy, vol=9500
+        fb_clear();
+        draw_char('1', false, true, false);
+        fb_render();
+        LOG_DIRECT("[TEST] Muc 1 (Xanh la - Sin thuan 16-bit, vol=9500): Do..Do\r\n");
+        for (int n = 0; n < 8; n++) {
+            play_note_ex(scale8[n], 280, 9500, false);
+            play_silence(65);
         }
+        play_silence(300);
+        vTaskDelay(pdMS_TO_TICKS(600));
 
-        check_es8388_health("AfterCal");
+        // Muc 2: Vang - Am sac hai chuan hoa dinh, vol=9500
+        fb_clear();
+        draw_char('2', true, true, false);
+        fb_render();
+        LOG_DIRECT("[TEST] Muc 2 (Vang - Am sac hai chuan hoa dinh, vol=9500): Do..Do\r\n");
+        for (int n = 0; n < 8; n++) {
+            play_note_ex(scale8[n], 280, 9500, true);
+            play_silence(65);
+        }
+        play_silence(300);
+        vTaskDelay(pdMS_TO_TICKS(600));
+
+        // Muc 3: Xanh ngoc - Giai dieu Ode to Joy, am sac hai, vol=11500
+        fb_clear();
+        draw_char('3', false, true, true);
+        fb_render();
+        LOG_DIRECT("[TEST] Muc 3 (Xanh ngoc - Giai dieu Ode to Joy, vol=11500): 15 not\r\n");
+        const uint16_t joy_notes[] = {659, 659, 698, 784, 784, 698, 659, 587, 523, 523, 587, 659, 659, 587, 587};
+        const uint16_t joy_durs[]  = {240, 240, 240, 240, 240, 240, 240, 240, 240, 240, 240, 240, 340, 140, 440};
+        for (int n = 0; n < 15; n++) {
+            play_note_ex(joy_notes[n], joy_durs[n], 11500, true);
+            play_silence(45);
+        }
+        play_silence(300);
+        vTaskDelay(pdMS_TO_TICKS(600));
+
+        check_es8388_health("AfterNoteTest");
+#else
+        round++;
+        LOG_DIRECT(">>> DEMO VONG %lu <<<\r\n", (unsigned long)round);
+        trigger_sound(SOUND_STARTUP);
+        vTaskDelay(pdMS_TO_TICKS(200));
+        test_full_colors();
+        test_digits_0_to_9();
+        test_words_esp_ok();
+        anim_beating_heart(4000);
+        anim_winking_smiley(3300);
+        anim_pacman(3000);
+        anim_rain_and_thunder(4000);
+        anim_equalizer(6000);
+        anim_doom_fire(4000);
+        check_es8388_health("AfterDemo");
+#endif
     }
 }
 
@@ -1121,10 +1233,9 @@ extern "C" void app_main(void) {
     gpio_set_level(PIN_CLK, 0);
     gpio_set_level(PIN_DIO, 0);
 
-
-
-    // 3. Khởi tạo hàng đợi âm thanh
-    s_sound_queue = xQueueCreate(10, sizeof(sound_effect_t));
+    // 2. Khoi tao mutex I2C & hang doi am thanh do dai 1 (ho tro xQueueOverwrite)
+    s_i2c_mutex = xSemaphoreCreateRecursiveMutex();
+    s_sound_queue = xQueueCreate(1, sizeof(sound_effect_t));
 
     // 4. Tạo task âm thanh chạy độc lập
     xTaskCreate(audio_task, "audio_task", 4096, NULL, 6, NULL);
