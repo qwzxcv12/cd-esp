@@ -534,6 +534,17 @@ static void check_es8388_health(const char *tag) {
     }
 }
 
+static inline void es8388_set_out_vol(uint8_t out_reg) {
+    if (!s_es8388_ready) return;
+    es8388_write_reg(0x2E, out_reg);
+    es8388_write_reg(0x2F, out_reg);
+    es8388_write_reg(0x30, out_reg);
+    es8388_write_reg(0x31, out_reg);
+    uint8_t rb = 0;
+    es8388_read_reg(0x2E, &rb);
+    LOG_DIRECT("[ES8388] Set OUT1/OUT2 = 0x%02X (readback=0x%02X)\r\n", out_reg, rb);
+}
+
 
 
 // ============================================================================
@@ -1181,23 +1192,46 @@ static const uint16_t ALIEN_EYES_BMP[16] = {
 #endif
 
 #if AUDIO_ALIEN_VOICE_TEST
-        if (round == 0) {
+        round++;
+        LOG_DIRECT("\r\n>>> VONG %lu: DO 4 MUC AM LUONG TREN NGUON PAM8403 5V (-9dB -> 0dB) <<<\r\n", (unsigned long)round);
+
+        // Nhay mat Alien 700ms bao hieu bat dau chu ky 1 -> 2 -> 3 -> 4
+        fb_clear();
+        draw_bitmap(ALIEN_HEAD_BMP, false, true, false);
+        draw_bitmap(ALIEN_EYES_BMP, false, false, true);
+        fb_render();
+        vTaskDelay(pdMS_TO_TICKS(700));
+
+        struct VolStep {
+            char label;
+            bool r, g, b;
+            uint8_t out_reg;
+            const char *db_str;
+        };
+        static const VolStep steps[4] = {
+            {'1', false, true,  false, 0x18, "-9 dB (Xanh la)"},
+            {'2', true,  true,  false, 0x1A, "-6 dB (Vang)"},
+            {'3', false, true,  true,  0x1C, "-3 dB (Xanh ngoc)"},
+            {'4', true,  false, false, 0x1E, "0 dB MAX (Do)"},
+        };
+
+        for (int s = 0; s < 4; s++) {
             fb_clear();
+            draw_char(steps[s].label, steps[s].r, steps[s].g, steps[s].b);
             fb_render();
-            LOG_DIRECT("[ALIEN] LED TAT: Phat thu \"Xin chao, toi la nguoi ngoai hanh tinh\" (24kHz->48kHz, OUT=0x16)...\r\n");
+
+            play_silence(30);
+            vTaskDelay(pdMS_TO_TICKS(30));
+            es8388_set_out_vol(steps[s].out_reg);
+            vTaskDelay(pdMS_TO_TICKS(40));
+
+            LOG_DIRECT("[TEST 5V] Muc %c [%s]: OUT=0x%02X -> Phat \"Xin chao, toi la nguoi ngoai hanh tinh\"...\r\n",
+                       steps[s].label, steps[s].db_str, steps[s].out_reg);
             play_alien_voice();
-            vTaskDelay(pdMS_TO_TICKS(800));
+            vTaskDelay(pdMS_TO_TICKS(900));
         }
 
-        round++;
-        fb_clear();
-        draw_bitmap(ALIEN_HEAD_BMP, false, true, false); // Mat Alien xanh la
-        draw_bitmap(ALIEN_EYES_BMP, false, false, true); // Mat phat sang xanh duong
-        fb_render();
-        LOG_DIRECT("[ALIEN Vong %lu] Phat: \"Xin chao, toi la nguoi ngoai hanh tinh\"...\r\n", (unsigned long)round);
-        play_alien_voice();
-        vTaskDelay(pdMS_TO_TICKS(2500));
-        check_es8388_health("AfterAlienVoice");
+        check_es8388_health("After4Levels");
 #elif AUDIO_NOTE_TEST_ONLY
         if (round == 0) {
             fb_clear();
