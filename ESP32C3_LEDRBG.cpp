@@ -1392,71 +1392,19 @@ static void display_task(void *pvParameters) {
         }
 
 #if AUDIO_ALIEN_VOICE_TEST
-static const uint16_t ALIEN_HEAD_BMP[16] = {
-    0x07E0, 0x1FF8, 0x3FFC, 0x7FFE, 0x7FFE, 0x63C6, 0x63C6, 0x73CE,
-    0x3FFC, 0x3FFC, 0x1FF8, 0x1BD8, 0x07E0, 0x03C0, 0x0180, 0x0000
-};
-static const uint16_t ALIEN_EYES_BMP[16] = {
-    0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x1C38, 0x1C38, 0x0C30,
-    0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000
-};
-#endif
-
-#if AUDIO_ALIEN_VOICE_TEST
         if (round == 0) {
-            probe_3axis_sensor();
+            fb_clear();
+            draw_char('1', false, true, false);
+            fb_render();
+            LOG_DIRECT("[BOOT] Hien & doc so '1' khi khoi dong (Muc 2: OUT=0x1A -6dB)...\r\n");
+            play_char_voice('1');
+            vTaskDelay(pdMS_TO_TICKS(300));
+            check_es8388_health("BootSound1");
         }
         round++;
-        LOG_DIRECT("\r\n>>> VONG %lu: XIN CHAO + HIEN & DOC DU SO 0-9 VA CHU A-Z (Muc 2: OUT=0x1A -6dB) <<<\r\n", (unsigned long)round);
-
-        static const bool PALETTE[7][3] = {
-            {true,  false, false}, // Do
-            {false, true,  false}, // Xanh la
-            {false, false, true},  // Xanh duong
-            {true,  true,  false}, // Vang
-            {false, true,  true},  // Xanh ngoc
-            {true,  false, true},  // Hong
-            {true,  true,  true},  // Trang
-        };
-
-        // 1. Cau Xin chao + mat Alien xanh la / mat xanh duong
-        fb_clear();
-        draw_bitmap(ALIEN_HEAD_BMP, false, true, false);
-        draw_bitmap(ALIEN_EYES_BMP, false, false, true);
-        fb_render();
-        LOG_DIRECT("[VOICE] Cau chao: \"Xin chao, toi la nguoi ngoai hanh tinh\"\r\n");
-        play_voice_clip(VOICE_IDX_GREETING);
-        vTaskDelay(pdMS_TO_TICKS(500));
-
-        // 2. Hien & doc du 10 chu so 0 -> 9
-        LOG_DIRECT("[VOICE] Bat dau doc & hien thi so 0 -> 9...\r\n");
-        for (int d = 0; d <= 9; d++) {
-            char ch = (char)('0' + d);
-            const bool *col = PALETTE[d % 7];
-            fb_clear();
-            draw_char(ch, col[0], col[1], col[2]);
-            fb_render();
-            LOG_DIRECT("[VOICE] So '%c'\r\n", ch);
-            play_char_voice(ch);
-            vTaskDelay(pdMS_TO_TICKS(180));
-        }
-        vTaskDelay(pdMS_TO_TICKS(450));
-
-        // 3. Hien & doc du 26 chu cai A -> Z
-        LOG_DIRECT("[VOICE] Bat dau doc & hien thi chu A -> Z...\r\n");
-        for (int k = 0; k < 26; k++) {
-            char ch = (char)('A' + k);
-            const bool *col = PALETTE[k % 7];
-            fb_clear();
-            draw_char(ch, col[0], col[1], col[2]);
-            fb_render();
-            LOG_DIRECT("[VOICE] Chu '%c'\r\n", ch);
-            play_char_voice(ch);
-            vTaskDelay(pdMS_TO_TICKS(180));
-        }
-
-        check_es8388_health("AfterAlphaNum");
-        vTaskDelay(pdMS_TO_TICKS(1000));
+        LOG_DIRECT("\r\n>>> QUET CAM BIEN 3 TRUC & CHAN PI4IOE (LAN %lu) <<<\r\n", (unsigned long)round);
+        probe_3axis_sensor();
+        vTaskDelay(pdMS_TO_TICKS(5000));
 #elif AUDIO_NOTE_TEST_ONLY
         if (round == 0) {
             fb_clear();
