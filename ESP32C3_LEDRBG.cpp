@@ -17,6 +17,7 @@
 #include "driver/gpio.h"
 #include "driver/i2c.h"
 #include "driver/i2s_std.h"
+#include "driver/uart.h"
 #include "esp_log.h"
 #include "esp_rom_sys.h"
 #include "font16x16.h"
@@ -642,6 +643,482 @@ static bool lis3dh_read_xyz_mg(int16_t *x_mg, int16_t *y_mg, int16_t *z_mg, uint
     if (y_mg) *y_mg = (int16_t)(((int32_t)ry * 1000) / 16384);
     if (z_mg) *z_mg = (int16_t)(((int32_t)rz * 1000) / 16384);
     return true;
+}
+
+// ============================================================================
+// DO TU DONG MODULE NFC CR95HFV5 (PI4IOE5V6416 + ESP32-C3 UART 57600 / SPI)
+// ============================================================================
+static const char *pi_pin_name(int id) {
+    static const char *NAMES[16] = {
+        "P0_0(Pin1)", "P0_1(Pin2)", "P0_2(Pin3)", "P0_3(Pin4)",
+        "P0_4(Pin5)", "P0_5(Pin6)", "P0_6(Pin7)", "P0_7(Pin8)",
+        "P1_0(Pin10)", "P1_1(Pin11)", "P1_2(Pin12)", "P1_3(Pin13)",
+        "P1_4(Pin14)", "P1_5(Pin15)", "P1_6(Pin16)", "P1_7(Pin17)"
+    };
+    return (id >= 0 && id < 16) ? NAMES[id] : "?";
+}
+
+static uint8_t s_pi_out0 = 0xFF, s_pi_out1 = 0xFF;
+static uint8_t s_pi_cfg0 = 0xF0, s_pi_cfg1 = 0xFF;
+
+static void pi_sync_dirs_outs(void) {
+    s_pi_out0 = (s_pi_out0 & 0xF0) | (s_port0_state & 0x0F);
+    s_pi_cfg0 = (s_pi_cfg0 & 0xF0); // P0_0..P0_3 luon OUTPUT (CS1..CS4 LED)
+    s_pi_cfg1 |= (1 << 2);          // P1_2 luon INPUT (LIS3DH INT)
+    i2c_write_byte(0x02, s_pi_out0);
+    i2c_write_byte(0x03, s_pi_out1);
+    i2c_write_byte(0x06, s_pi_cfg0);
+    i2c_write_byte(0x07, s_pi_cfg1);
+}
+
+static void pi_drive_pin(int id, int level) {
+    if (id < 4 || id == 10 || id >= 16) return; // Bao ve CS1..CS4 va P1_2 (LIS3DH INT)
+    if (id < 8) {
+        if (level) s_pi_out0 |= (1 << id); else s_pi_out0 &= ~(1 << id);
+        s_pi_cfg0 &= ~(1 << id);
+    } else {
+        int b = id - 8;
+        if (level) s_pi_out1 |= (1 << b); else s_pi_out1 &= ~(1 << b);
+        s_pi_cfg1 &= ~(1 << b);
+    }
+    pi_sync_dirs_outs();
+}
+
+static void pi_release_pin(int id) {
+    if (id < 4 || id == 10 || id >= 16) return;
+    if (id < 8) s_pi_cfg0 |= (1 << id);
+    else s_pi_cfg1 |= (1 << (id - 8));
+    pi_sync_dirs_outs();
+}
+
+static void read_all_pupd(uint8_t *pu0, uint8_t *pu1, uint8_t *pd0, uint8_t *pd1,
+                          uint8_t *epu, uint8_t *epd, int skip_esp_idx) {
+    // Doc PU/PD cua PI4IOE5V6416
+    i2c_write_byte(0x48, 0xFF); i2c_write_byte(0x49, 0xFF);
+    i2c_write_byte(0x46, 0xF0); i2c_write_byte(0x47, 0xFF);
+    delay_us(300);
+    pi4ioe_read_byte(0x00, pu0);
+    pi4ioe_read_byte(0x01, pu1);
+
+    i2c_write_byte(0x48, 0x00); i2c_write_byte(0x49, 0x00);
+    delay_us(300);
+    pi4ioe_read_byte(0x00, pd0);
+    pi4ioe_read_byte(0x01, pd1);
+
+    i2c_write_byte(0x46, 0x00); i2c_write_byte(0x47, 0x00);
+
+    // Doc PU/PD cua 4 chan trong ESP32-C3 (GPIO 2, 3, 4, 10)
+    const gpio_num_t eg[4] = {GPIO_NUM_2, GPIO_NUM_3, GPIO_NUM_4, GPIO_NUM_10};
+    uint8_t eu = 0, ed = 0;
+    for (int i = 0; i < 4; i++) {
+        if (i == skip_esp_idx) continue;
+        gpio_set_direction(eg[i], GPIO_MODE_INPUT);
+        gpio_set_pull_mode(eg[i], GPIO_PULLUP_ONLY);
+        delay_us(40);
+        if (gpio_get_level(eg[i])) eu |= (1 << i);
+        gpio_set_pull_mode(eg[i], GPIO_PULLDOWN_ONLY);
+        delay_us(40);
+        if (gpio_get_level(eg[i])) ed |= (1 << i);
+        gpio_set_pull_mode(eg[i], GPIO_FLOATING);
+    }
+    *epu = eu;
+    *epd = ed;
+}
+
+static bool cr95hf_try_uart_pair(gpio_num_t tx_pin, gpio_num_t rx_pin, const char *tag) {
+    // 1. Gui xung danh thuc IRQ_IN (keo TX thap 200us roi len cao, cho 12ms)
+    gpio_reset_pin(tx_pin);
+    gpio_reset_pin(rx_pin);
+    gpio_set_direction(tx_pin, GPIO_MODE_OUTPUT);
+    gpio_set_level(tx_pin, 1);
+    delay_us(100);
+    gpio_set_level(tx_pin, 0);
+    delay_us(250);
+    gpio_set_level(tx_pin, 1);
+    vTaskDelay(pdMS_TO_TICKS(12));
+
+    // 2. Mo UART_NUM_1 o 57600 8N1 (toc do mac dinh cua CR95HF)
+    uart_config_t ucfg = {};
+    ucfg.baud_rate = 57600;
+    ucfg.data_bits = UART_DATA_8_BITS;
+    ucfg.parity    = UART_PARITY_DISABLE;
+    ucfg.stop_bits = UART_STOP_BITS_1;
+    ucfg.flow_ctrl = UART_HW_FLOWCTRL_DISABLE;
+    ucfg.source_clk = UART_SCLK_DEFAULT;
+
+    if (uart_driver_install(UART_NUM_1, 256, 0, 0, NULL, 0) != ESP_OK) return false;
+    uart_param_config(UART_NUM_1, &ucfg);
+    uart_set_pin(UART_NUM_1, tx_pin, rx_pin, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
+    uart_flush_input(UART_NUM_1);
+
+    // 3. Gui lenh ECHO (0x55)
+    uint8_t echo = 0x55;
+    uart_write_bytes(UART_NUM_1, &echo, 1);
+    uint8_t rxbuf[32] = {0};
+    int n = uart_read_bytes(UART_NUM_1, rxbuf, sizeof(rxbuf), pdMS_TO_TICKS(15));
+    bool found = false;
+    if (n > 0) {
+        LOG_DIRECT("[CR95HF UART @%s] TX=GPIO%d RX=GPIO%d -> ECHO nhan %d byte: %02X %02X %02X\r\n",
+                   tag, (int)tx_pin, (int)rx_pin, n, rxbuf[0], (n > 1 ? rxbuf[1] : 0), (n > 2 ? rxbuf[2] : 0));
+        if (rxbuf[0] == 0x55) {
+            found = true;
+            // Gui lenh IDN (0x01 0x00) de doc ten chip CR95HF
+            uint8_t idn[2] = {0x01, 0x00};
+            uart_flush_input(UART_NUM_1);
+            uart_write_bytes(UART_NUM_1, idn, 2);
+            memset(rxbuf, 0, sizeof(rxbuf));
+            int m = uart_read_bytes(UART_NUM_1, rxbuf, sizeof(rxbuf) - 1, pdMS_TO_TICKS(25));
+            LOG_DIRECT("  >>> PHAT HIEN CR95HF UART! TX=GPIO%d RX=GPIO%d | IDN (%dB): ", (int)tx_pin, (int)rx_pin, m);
+            for (int i = 0; i < m; i++) LOG_DIRECT("%02X ", rxbuf[i]);
+            if (m > 4) {
+                char txt[24] = {0};
+                int len = rxbuf[1];
+                if (len > 15) len = 15;
+                for (int i = 0; i < len && (2 + i) < m; i++) {
+                    uint8_t c = rxbuf[2 + i];
+                    txt[i] = (c >= 32 && c < 127) ? (char)c : '.';
+                }
+                LOG_DIRECT("| \"%s\"", txt);
+            }
+            LOG_DIRECT("\r\n");
+        }
+    }
+
+    uart_driver_delete(UART_NUM_1);
+    gpio_reset_pin(tx_pin);
+    gpio_reset_pin(rx_pin);
+    gpio_set_direction(tx_pin, GPIO_MODE_INPUT);
+    gpio_set_direction(rx_pin, GPIO_MODE_INPUT);
+    return found;
+}
+
+static uint8_t cr95hf_bb_xfer(gpio_num_t sck, gpio_num_t mosi, gpio_num_t miso, uint8_t tx) {
+    uint8_t rx = 0;
+    for (int i = 7; i >= 0; i--) {
+        gpio_set_level(mosi, (tx >> i) & 1);
+        delay_us(3);
+        gpio_set_level(sck, 1);
+        delay_us(3);
+        rx = (uint8_t)((rx << 1) | (gpio_get_level(miso) & 1));
+        gpio_set_level(sck, 0);
+    }
+    return rx;
+}
+
+static void cr95hf_ss_set(bool ss_is_pi, int ss_pin, int lvl) {
+    if (ss_is_pi) {
+        pi_drive_pin(ss_pin, lvl);
+    } else {
+        gpio_set_level((gpio_num_t)ss_pin, lvl);
+    }
+    delay_us(4);
+}
+
+static bool cr95hf_try_spi_combo(gpio_num_t sck, gpio_num_t mosi, gpio_num_t miso,
+                                 bool ss_is_pi, int ss_pin, const char *tag) {
+    gpio_set_direction(sck, GPIO_MODE_OUTPUT);
+    gpio_set_direction(mosi, GPIO_MODE_OUTPUT);
+    gpio_set_direction(miso, GPIO_MODE_INPUT);
+    gpio_set_pull_mode(miso, GPIO_PULLDOWN_ONLY);
+    gpio_set_level(sck, 0);
+    gpio_set_level(mosi, 0);
+    if (!ss_is_pi) {
+        gpio_set_direction((gpio_num_t)ss_pin, GPIO_MODE_OUTPUT);
+        gpio_set_level((gpio_num_t)ss_pin, 1);
+    } else {
+        pi_drive_pin(ss_pin, 1);
+    }
+    delay_us(20);
+
+    // 1. Gui lenh ECHO (Control=0x00, Cmd=0x55)
+    cr95hf_ss_set(ss_is_pi, ss_pin, 0);
+    cr95hf_bb_xfer(sck, mosi, miso, 0x00);
+    cr95hf_bb_xfer(sck, mosi, miso, 0x55);
+    cr95hf_ss_set(ss_is_pi, ss_pin, 1);
+
+    // 2. Poll trang thai (Control=0x03) cho bit 3 (0x08 = Data Ready)
+    uint8_t st = 0;
+    bool ready = false;
+    for (int t = 0; t < 6; t++) {
+        delay_us(600);
+        cr95hf_ss_set(ss_is_pi, ss_pin, 0);
+        cr95hf_bb_xfer(sck, mosi, miso, 0x03);
+        st = cr95hf_bb_xfer(sck, mosi, miso, 0x00);
+        cr95hf_ss_set(ss_is_pi, ss_pin, 1);
+        if (st != 0x00 && st != 0xFF && (st & 0x08)) {
+            ready = true;
+            break;
+        }
+    }
+
+    bool found = false;
+    if (ready) {
+        // 3. Doc phan hoi (Control=0x02)
+        cr95hf_ss_set(ss_is_pi, ss_pin, 0);
+        cr95hf_bb_xfer(sck, mosi, miso, 0x02);
+        uint8_t resp = cr95hf_bb_xfer(sck, mosi, miso, 0x00);
+        cr95hf_ss_set(ss_is_pi, ss_pin, 1);
+        if (resp == 0x55) {
+            found = true;
+            // Doc IDN (0x01, 0x00)
+            cr95hf_ss_set(ss_is_pi, ss_pin, 0);
+            cr95hf_bb_xfer(sck, mosi, miso, 0x00);
+            cr95hf_bb_xfer(sck, mosi, miso, 0x01);
+            cr95hf_bb_xfer(sck, mosi, miso, 0x00);
+            cr95hf_ss_set(ss_is_pi, ss_pin, 1);
+
+            bool idn_rdy = false;
+            for (int t = 0; t < 20; t++) {
+                vTaskDelay(pdMS_TO_TICKS(1));
+                cr95hf_ss_set(ss_is_pi, ss_pin, 0);
+                cr95hf_bb_xfer(sck, mosi, miso, 0x03);
+                uint8_t s2 = cr95hf_bb_xfer(sck, mosi, miso, 0x00);
+                cr95hf_ss_set(ss_is_pi, ss_pin, 1);
+                if (s2 != 0xFF && (s2 & 0x08)) { idn_rdy = true; break; }
+            }
+            uint8_t idn_buf[24] = {0};
+            int idn_len = 0;
+            if (idn_rdy) {
+                cr95hf_ss_set(ss_is_pi, ss_pin, 0);
+                cr95hf_bb_xfer(sck, mosi, miso, 0x02);
+                uint8_t code = cr95hf_bb_xfer(sck, mosi, miso, 0x00);
+                uint8_t len  = cr95hf_bb_xfer(sck, mosi, miso, 0x00);
+                idn_buf[0] = code;
+                idn_buf[1] = len;
+                int rd = (len < 20) ? len : 20;
+                for (int i = 0; i < rd; i++) idn_buf[2 + i] = cr95hf_bb_xfer(sck, mosi, miso, 0x00);
+                idn_len = 2 + rd;
+                cr95hf_ss_set(ss_is_pi, ss_pin, 1);
+            }
+            LOG_DIRECT("  >>> PHAT HIEN CR95HF SPI [%s]! SCK=GPIO%d MOSI=GPIO%d MISO=GPIO%d SS=%s (st=0x%02X) | IDN: ",
+                       tag, (int)sck, (int)mosi, (int)miso,
+                       ss_is_pi ? pi_pin_name(ss_pin) : (ss_pin == 2 ? "GPIO2" : ss_pin == 3 ? "GPIO3" : ss_pin == 4 ? "GPIO4" : "GPIO10"),
+                       st);
+            for (int i = 0; i < idn_len; i++) LOG_DIRECT("%02X ", idn_buf[i]);
+            if (idn_len > 4) {
+                char txt[20] = {0};
+                int n = idn_buf[1]; if (n > 15) n = 15;
+                for (int i = 0; i < n && (2 + i) < idn_len; i++) {
+                    uint8_t c = idn_buf[2 + i];
+                    txt[i] = (c >= 32 && c < 127) ? (char)c : '.';
+                }
+                LOG_DIRECT("| \"%s\"", txt);
+            }
+            LOG_DIRECT("\r\n");
+        }
+    }
+
+    // Tra chan ve trang thai an toan
+    gpio_set_pull_mode(miso, GPIO_FLOATING);
+    gpio_set_direction(sck, GPIO_MODE_INPUT);
+    gpio_set_direction(mosi, GPIO_MODE_INPUT);
+    if (!ss_is_pi) gpio_set_direction((gpio_num_t)ss_pin, GPIO_MODE_INPUT);
+    else pi_release_pin(ss_pin);
+    return found;
+}
+
+static void cr95hf_wake_pulses(bool keep_p1_5_hi) {
+    // Gui xung danh thuc IRQ_IN (thap 200us -> cao) tren cac chan keo cao PI4IOE & GPIO trong
+    if (keep_p1_5_hi) {
+        pi_drive_pin(13, 1); // P1_5 = HIGH (neu la chan cap nguon NFC)
+        vTaskDelay(pdMS_TO_TICKS(15));
+    }
+    const int wake_pi[4] = {4, 8, 9, 12}; // P0_4, P1_0, P1_1, P1_4
+    for (int i = 0; i < 4; i++) {
+        pi_drive_pin(wake_pi[i], 0);
+        delay_us(200);
+        pi_drive_pin(wake_pi[i], 1);
+        pi_release_pin(wake_pi[i]);
+    }
+    const gpio_num_t wake_eg[4] = {GPIO_NUM_2, GPIO_NUM_3, GPIO_NUM_4, GPIO_NUM_10};
+    for (int i = 0; i < 4; i++) {
+        gpio_set_direction(wake_eg[i], GPIO_MODE_OUTPUT);
+        gpio_set_level(wake_eg[i], 0);
+        delay_us(200);
+        gpio_set_level(wake_eg[i], 1);
+        gpio_set_direction(wake_eg[i], GPIO_MODE_INPUT);
+    }
+    vTaskDelay(pdMS_TO_TICKS(15));
+}
+
+static void probe_cr95hf_nfc(void) {
+    LOG_DIRECT("\r\n================ DO TIM MODULE NFC CR95HFV5 & LIEN KET CHAN ================\r\n");
+    s_pi_out0 = 0xFF; s_pi_out1 = 0xFF;
+    s_pi_cfg0 = 0xF0; s_pi_cfg1 = 0xFF;
+    pi_sync_dirs_outs();
+
+    const gpio_num_t eg[4] = {GPIO_NUM_2, GPIO_NUM_3, GPIO_NUM_4, GPIO_NUM_10};
+    const char *eg_name[4] = {"GPIO2", "GPIO3", "GPIO4", "GPIO10"};
+
+    // --- BUOC 1: DO LIEN KET PHAN CUNG GIUA CAC CHAN PI4IOE5V6416 <-> ESP32-C3 ---
+    uint8_t b_pu0 = 0, b_pu1 = 0, b_pd0 = 0, b_pd1 = 0, b_epu = 0, b_epd = 0;
+    read_all_pupd(&b_pu0, &b_pu1, &b_pd0, &b_pd1, &b_epu, &b_epd, -1);
+    LOG_DIRECT("[LINK Base] PI4 P0(PU=%02X PD=%02X) P1(PU=%02X PD=%02X) | ESP(PU=%02X PD=%02X)\r\n",
+               b_pu0 & 0xF0, b_pd0 & 0xF0, b_pu1, b_pd1, b_epu, b_epd);
+
+    const int test_pi[] = {4, 8, 9, 12, 13, 5, 6, 7, 11, 14, 15}; // P0_4, P1_0, P1_1, P1_4, P1_5, va 6 chan tha noi
+    const int test_lv[] = {0, 0, 0,  0,  1, 0, 0, 0,  0,  0,  0};
+    for (int t = 0; t < (int)(sizeof(test_pi) / sizeof(test_pi[0])); t++) {
+        int id = test_pi[t];
+        int lv = test_lv[t];
+        pi_drive_pin(id, lv);
+        vTaskDelay(pdMS_TO_TICKS(id == 13 ? 20 : 4));
+
+        // Kiem tra doc lai chinh chan dang keo (phan biet tro keo hay noi thang VCC/GND)
+        uint8_t r0 = 0, r1 = 0;
+        pi4ioe_read_byte(0x00, &r0);
+        pi4ioe_read_byte(0x01, &r1);
+        int self_rd = (id < 8) ? ((r0 >> id) & 1) : ((r1 >> (id - 8)) & 1);
+
+        uint8_t pu0 = 0, pu1 = 0, pd0 = 0, pd1 = 0, epu = 0, epd = 0;
+        read_all_pupd(&pu0, &pu1, &pd0, &pd1, &epu, &epd, -1);
+
+        int hits = 0;
+        for (int b = 4; b < 8; b++) {
+            if (b == id) continue;
+            if ((((pu0 ^ b_pu0) | (pd0 ^ b_pd0)) & (1 << b))) {
+                LOG_DIRECT("  [LINK] Keo %s=%d (rd=%d) -> %s doi (PU,PD): (%d,%d)->(%d,%d)\r\n",
+                           pi_pin_name(id), lv, self_rd, pi_pin_name(b),
+                           (b_pu0 >> b) & 1, (b_pd0 >> b) & 1, (pu0 >> b) & 1, (pd0 >> b) & 1);
+                hits++;
+            }
+        }
+        for (int b = 0; b < 8; b++) {
+            if ((b + 8) == id || b == 2) continue;
+            if ((((pu1 ^ b_pu1) | (pd1 ^ b_pd1)) & (1 << b))) {
+                LOG_DIRECT("  [LINK] Keo %s=%d (rd=%d) -> %s doi (PU,PD): (%d,%d)->(%d,%d)\r\n",
+                           pi_pin_name(id), lv, self_rd, pi_pin_name(b + 8),
+                           (b_pu1 >> b) & 1, (b_pd1 >> b) & 1, (pu1 >> b) & 1, (pd1 >> b) & 1);
+                hits++;
+            }
+        }
+        for (int i = 0; i < 4; i++) {
+            if ((((epu ^ b_epu) | (epd ^ b_epd)) & (1 << i))) {
+                LOG_DIRECT("  [LINK] Keo %s=%d (rd=%d) -> %s doi (PU,PD): (%d,%d)->(%d,%d)\r\n",
+                           pi_pin_name(id), lv, self_rd, eg_name[i],
+                           (b_epu >> i) & 1, (b_epd >> i) & 1, (epu >> i) & 1, (epd >> i) & 1);
+                hits++;
+            }
+        }
+        if (self_rd != lv) {
+            LOG_DIRECT("  [PIN HARD] %s keo %d nhung doc lai van=%d (co the noi cung VCC/GND)\r\n",
+                       pi_pin_name(id), lv, self_rd);
+        }
+        if (id == 13 && hits > 0) {
+            scan_i2c_extra_devices("P1_5_HI");
+        }
+        pi_release_pin(id);
+    }
+
+    // Kiem tra keo tung chan ESP32 GPIO 2,3,4,10 xuong 0 xem co lam thay doi PI4IOE / GPIO khac khong
+    for (int s = 0; s < 4; s++) {
+        gpio_set_direction(eg[s], GPIO_MODE_OUTPUT);
+        gpio_set_level(eg[s], 0);
+        vTaskDelay(pdMS_TO_TICKS(4));
+        uint8_t pu0 = 0, pu1 = 0, pd0 = 0, pd1 = 0, epu = 0, epd = 0;
+        read_all_pupd(&pu0, &pu1, &pd0, &pd1, &epu, &epd, s);
+        for (int b = 4; b < 8; b++) {
+            if ((((pu0 ^ b_pu0) | (pd0 ^ b_pd0)) & (1 << b))) {
+                LOG_DIRECT("  [LINK] Keo %s=0 -> %s doi (PU,PD): (%d,%d)->(%d,%d)\r\n",
+                           eg_name[s], pi_pin_name(b),
+                           (b_pu0 >> b) & 1, (b_pd0 >> b) & 1, (pu0 >> b) & 1, (pd0 >> b) & 1);
+            }
+        }
+        for (int b = 0; b < 8; b++) {
+            if (b == 2) continue;
+            if ((((pu1 ^ b_pu1) | (pd1 ^ b_pd1)) & (1 << b))) {
+                LOG_DIRECT("  [LINK] Keo %s=0 -> %s doi (PU,PD): (%d,%d)->(%d,%d)\r\n",
+                           eg_name[s], pi_pin_name(b + 8),
+                           (b_pu1 >> b) & 1, (b_pd1 >> b) & 1, (pu1 >> b) & 1, (pd1 >> b) & 1);
+            }
+        }
+        for (int i = 0; i < 4; i++) {
+            if (i == s) continue;
+            if ((((epu ^ b_epu) | (epd ^ b_epd)) & (1 << i))) {
+                LOG_DIRECT("  [LINK] Keo %s=0 -> %s doi (PU,PD): (%d,%d)->(%d,%d)\r\n",
+                           eg_name[s], eg_name[i],
+                           (b_epu >> i) & 1, (b_epd >> i) & 1, (epu >> i) & 1, (epd >> i) & 1);
+            }
+        }
+        gpio_set_direction(eg[s], GPIO_MODE_INPUT);
+    }
+
+    // --- BUOC 2: QUET CR95HF UART 57600 TREN 12 CAP (TX, RX) CUA GPIO 2,3,4,10 ---
+    bool nfc_found = false;
+    LOG_DIRECT("[CR95HF] Quet UART 57600 tren cac cap GPIO 2, 3, 4, 10...\r\n");
+    for (int pass = 0; pass < 2 && !nfc_found; pass++) {
+        cr95hf_wake_pulses(pass == 1);
+        const char *ptag = (pass == 0) ? "DEF" : "P1_5_HI";
+        for (int tx = 0; tx < 4 && !nfc_found; tx++) {
+            for (int rx = 0; rx < 4 && !nfc_found; rx++) {
+                if (tx == rx) continue;
+                if (cr95hf_try_uart_pair(eg[tx], eg[rx], ptag)) nfc_found = true;
+            }
+        }
+        if (pass == 1) pi_release_pin(13);
+    }
+
+    // --- BUOC 3: QUET CR95HF SPI (ECHO 0x55 + IDN) ---
+    if (!nfc_found) {
+        LOG_DIRECT("[CR95HF] Quet SPI (GPIO 2,3,4,10 + SS tren PI4IOE + dung chung CLK/DIO)...\r\n");
+        for (int pass = 0; pass < 2 && !nfc_found; pass++) {
+            cr95hf_wake_pulses(pass == 1);
+            const char *ptag = (pass == 0) ? "DEF" : "P1_5_HI";
+
+            // 3A: Ca 4 chan SPI tren ESP32-C3 (GPIO 2, 3, 4, 10)
+            for (int a = 0; a < 4 && !nfc_found; a++) {
+                for (int b = 0; b < 4 && !nfc_found; b++) {
+                    if (b == a) continue;
+                    for (int c = 0; c < 4 && !nfc_found; c++) {
+                        if (c == a || c == b) continue;
+                        int d = 6 - a - b - c;
+                        if (cr95hf_try_spi_combo(eg[a], eg[b], eg[c], false, (int)eg[d], ptag)) nfc_found = true;
+                    }
+                }
+            }
+
+            // 3B: SCK/MOSI/MISO tren GPIO 2,3,4,10 + SS tren PI4IOE (P0_4, P1_0, P1_1, P1_4)
+            const int ss_pi[4] = {4, 8, 9, 12};
+            for (int si = 0; si < 4 && !nfc_found; si++) {
+                vTaskDelay(1);
+                for (int a = 0; a < 4 && !nfc_found; a++) {
+                    for (int b = 0; b < 4 && !nfc_found; b++) {
+                        if (b == a) continue;
+                        for (int c = 0; c < 4 && !nfc_found; c++) {
+                            if (c == a || c == b) continue;
+                            if (cr95hf_try_spi_combo(eg[a], eg[b], eg[c], true, ss_pi[si], ptag)) nfc_found = true;
+                        }
+                    }
+                }
+            }
+
+            // 3C: Dung chung CLK(GPIO1)/DIO(GPIO0) voi LED + MISO tren GPIO 2,3,4,10 + SS tren PI4IOE
+            for (int si = 0; si < 4 && !nfc_found; si++) {
+                for (int m = 0; m < 4 && !nfc_found; m++) {
+                    if (cr95hf_try_spi_combo(GPIO_NUM_1, GPIO_NUM_0, eg[m], true, ss_pi[si], "LED_BUS")) nfc_found = true;
+                    if (!nfc_found && cr95hf_try_spi_combo(GPIO_NUM_0, GPIO_NUM_1, eg[m], true, ss_pi[si], "LED_SWAP")) nfc_found = true;
+                }
+            }
+            if (pass == 1) pi_release_pin(13);
+        }
+    }
+
+    if (!nfc_found) {
+        LOG_DIRECT("[CR95HF] Chua thay phan hoi ECHO 0x55 tu UART/SPI tren cac to hop tren.\r\n");
+    }
+
+    // Khoi phuc lai chan LED (GPIO 0, GPIO 1) va PI4IOE5V6416 an toan
+    gpio_set_direction(PIN_CLK, GPIO_MODE_OUTPUT);
+    gpio_set_direction(PIN_DIO, GPIO_MODE_OUTPUT);
+    gpio_set_level(PIN_CLK, 0);
+    gpio_set_level(PIN_DIO, 0);
+    s_pi_cfg0 = 0xF0; s_pi_cfg1 = 0xFF;
+    pi_sync_dirs_outs();
+    i2c_write_byte(0x48, 0x00);
+    i2c_write_byte(0x49, 0x00);
+    i2c_write_byte(0x46, 0xE0);
+    i2c_write_byte(0x47, 0xC8);
+    LOG_DIRECT("============================================================================\r\n\r\n");
 }
 
 // ============================================================================
@@ -1543,6 +2020,7 @@ static void display_task(void *pvParameters) {
 
             probe_3axis_sensor();
             lis3dh_init_and_probe_int();
+            probe_cr95hf_nfc();
         }
         round++;
 
