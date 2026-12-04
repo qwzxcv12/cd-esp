@@ -97,6 +97,19 @@ static const int16_t SINE_TABLE[256] = {
 // ============================================================================
 // GIAO TIẾP I2C: PI4IOE5V6416 & ES8388
 // ============================================================================
+static esp_err_t i2c_read_reg_dev(uint8_t dev_addr, uint8_t reg, uint8_t *val) {
+    if (!val) return ESP_FAIL;
+    if (!i2c_lock()) return ESP_ERR_TIMEOUT;
+    esp_err_t err = i2c_master_write_read_device(I2C_PORT_NUM, dev_addr, &reg, 1, val, 1, pdMS_TO_TICKS(40));
+    i2c_unlock();
+    return err;
+}
+
+static esp_err_t pi4ioe_read_byte(uint8_t reg, uint8_t *val) {
+    if (!s_i2c_ready || !val) return ESP_FAIL;
+    return i2c_read_reg_dev(s_i2c_addr, reg, val);
+}
+
 static esp_err_t i2c_write_byte(uint8_t reg, uint8_t val) {
     if (!s_i2c_ready) return ESP_FAIL;
     if (!i2c_lock()) return ESP_ERR_TIMEOUT;
@@ -336,6 +349,159 @@ static void scan_and_init_i2c(void) {
     i2c_write_byte(0x4F, 0x00);         // Push-Pull output
     LOG_DIRECT("[I2C] Cau hinh PI4IOE5V6416 Port 0 lam CS1..CS4 thanh cong!\r\n");
     i2c_unlock();
+}
+
+static const char *guess_3axis_name(uint8_t addr, uint8_t r00, bool ok00, uint8_t r01, bool ok01,
+                                    uint8_t r0d, bool ok0d, uint8_t r0f, bool ok0f,
+                                    uint8_t r75, bool ok75) {
+    if (ok0f) {
+        if (r0f == 0x33 && (addr == 0x18 || addr == 0x19)) return "LIS3DH / LIS2DH12";
+        if (r0f == 0x11 && (addr == 0x18 || addr == 0x19)) return "SC7A20 / SC7A20H";
+        if (r0f == 0x14 && (addr == 0x1E || addr == 0x1F)) return "KX022 / KX023";
+        if (r0f == 0x3D && (addr == 0x1E || addr == 0x1F)) return "KX132";
+        if ((r0f == 0x69 || r0f == 0x6A || r0f == 0x6C) && (addr == 0x6A || addr == 0x6B)) return "LSM6DS3 / LSM6DSL / LSM6DSO";
+        if (r0f == 0x44 && (addr == 0x18 || addr == 0x19)) return "LIS2DW12";
+    }
+    if (ok00) {
+        if (r00 == 0xE7 && (addr == 0x12 || addr == 0x13)) return "QMA7981";
+        if (r00 == 0x90 && (addr == 0x12 || addr == 0x13)) return "QMA6100P";
+        if (r00 == 0xE5 && (addr == 0x53 || addr == 0x1D)) return "ADXL345";
+        if (r00 == 0x05 && (addr == 0x6A || addr == 0x6B)) return "QMI8658";
+        if (r00 == 0xD1 && (addr == 0x68 || addr == 0x69)) return "BMI160";
+        if (r00 == 0x24 && (addr == 0x68 || addr == 0x69)) return "BMI270";
+        if (r00 == 0x23 && (addr == 0x0F || addr == 0x1F)) return "STK8321 / STK8BA58";
+        if ((r00 == 0x03 || r00 == 0xF9 || r00 == 0xFA) && (addr == 0x18 || addr == 0x19)) return "BMA250 / BMA253 / BMA255";
+    }
+    if (ok01) {
+        if (r01 == 0x13 && (addr == 0x26 || addr == 0x27)) return "DA213 / DA217 / MSA301 / MSA311";
+    }
+    if (ok0d) {
+        if (r0d == 0x2A && (addr == 0x1C || addr == 0x1D)) return "MMA8452Q";
+        if (r0d == 0x1A && (addr == 0x1C || addr == 0x1D)) return "MMA8451Q";
+    }
+    if (ok75 && (addr == 0x68 || addr == 0x69)) {
+        if (r75 == 0x68) return "MPU6050";
+        if (r75 == 0x70) return "MPU6500";
+        if (r75 == 0x19) return "MPU6886";
+        if (r75 == 0x71) return "MPU9250";
+        if (r75 == 0x67) return "ICM42670-P";
+        if (r75 == 0x47) return "ICM42688-P";
+        if (r75 == 0x98) return "ICM20689";
+    }
+    return "Chua ro (xem ma thanh ghi)";
+}
+
+static int scan_i2c_extra_devices(const char *phase_tag) {
+    int found = 0;
+    for (uint8_t addr = 0x08; addr <= 0x77; addr++) {
+        if (addr == s_i2c_addr || addr == s_es8388_addr) continue;
+        if (probe_i2c_addr(addr)) {
+            found++;
+            uint8_t r00 = 0, r01 = 0, r0d = 0, r0f = 0, r18 = 0, r3b = 0, r75 = 0, rd0 = 0;
+            bool ok00 = (i2c_read_reg_dev(addr, 0x00, &r00) == ESP_OK);
+            bool ok01 = (i2c_read_reg_dev(addr, 0x01, &r01) == ESP_OK);
+            bool ok0d = (i2c_read_reg_dev(addr, 0x0D, &r0d) == ESP_OK);
+            bool ok0f = (i2c_read_reg_dev(addr, 0x0F, &r0f) == ESP_OK);
+            bool ok18 = (i2c_read_reg_dev(addr, 0x18, &r18) == ESP_OK);
+            bool ok3b = (i2c_read_reg_dev(addr, 0x3B, &r3b) == ESP_OK);
+            bool ok75 = (i2c_read_reg_dev(addr, 0x75, &r75) == ESP_OK);
+            bool okd0 = (i2c_read_reg_dev(addr, 0xD0, &rd0) == ESP_OK);
+            const char *name = guess_3axis_name(addr, r00, ok00, r01, ok01, r0d, ok0d, r0f, ok0f, r75, ok75);
+            LOG_DIRECT("[3AXIS @%s] PHAT HIEN I2C 0x%02X -> %s | R00=%02X(%d) R01=%02X(%d) R0D=%02X(%d) R0F=%02X(%d) R18=%02X(%d) R3B=%02X(%d) R75=%02X(%d) RD0=%02X(%d)\r\n",
+                       phase_tag, addr, name,
+                       r00, ok00, r01, ok01, r0d, ok0d, r0f, ok0f, r18, ok18, r3b, ok3b, r75, ok75, rd0, okd0);
+        }
+    }
+    if (found == 0) {
+        LOG_DIRECT("[3AXIS @%s] Khong thay dia chi I2C nao khac ngoai 0x%02X & 0x%02X.\r\n",
+                   phase_tag, s_i2c_addr, s_es8388_addr);
+    }
+    return found;
+}
+
+static void probe_3axis_sensor(void) {
+    LOG_DIRECT("\r\n================ DO TIM CAM BIEN 3 TRUC & CHAN PI4IOE5V6416 ================\r\n");
+
+    // 1. Quet toan bo I2C o trang thai hien tai (PI4IOE P0_4..P0_7 & P1 = OUTPUT HIGH)
+    int f_out_hi = scan_i2c_extra_devices("OUT_HI");
+
+    // 2. Khao sat an toan 12 chan trong tren PI4IOE5V6416 (P0_4..P0_7 va P1_0..P1_7) o che do INPUT
+    if (s_i2c_ready) {
+        i2c_write_byte(0x06, 0xF0); // P0_0..P0_3 giu OUTPUT (CS1..CS4), P0_4..P0_7 -> INPUT
+        i2c_write_byte(0x07, 0xFF); // P1_0..P1_7 -> INPUT
+
+        // 2a. Tha noi (Floating)
+        i2c_write_byte(0x46, 0x00);
+        i2c_write_byte(0x47, 0x00);
+        vTaskDelay(pdMS_TO_TICKS(10));
+        uint8_t fl0 = 0, fl1 = 0, pu0 = 0, pu1 = 0, pd0 = 0, pd1 = 0;
+        pi4ioe_read_byte(0x00, &fl0);
+        pi4ioe_read_byte(0x01, &fl1);
+
+        // 2b. Bat Pull-Up noi
+        i2c_write_byte(0x48, 0xFF);
+        i2c_write_byte(0x49, 0xFF);
+        i2c_write_byte(0x46, 0xF0);
+        i2c_write_byte(0x47, 0xFF);
+        vTaskDelay(pdMS_TO_TICKS(10));
+        pi4ioe_read_byte(0x00, &pu0);
+        pi4ioe_read_byte(0x01, &pu1);
+        if (f_out_hi == 0) {
+            scan_i2c_extra_devices("IN_PU");
+        }
+
+        // 2c. Bat Pull-Down noi
+        i2c_write_byte(0x48, 0x00);
+        i2c_write_byte(0x49, 0x00);
+        vTaskDelay(pdMS_TO_TICKS(10));
+        pi4ioe_read_byte(0x00, &pd0);
+        pi4ioe_read_byte(0x01, &pd1);
+        if (f_out_hi == 0) {
+            scan_i2c_extra_devices("IN_PD");
+        }
+
+        // In bang trang thai tung chan P0_4..P0_7 va P1_0..P1_7
+        LOG_DIRECT("[PI4IOE Pins] P0(7..4): FL=0x%02X PU=0x%02X PD=0x%02X | P1(7..0): FL=0x%02X PU=0x%02X PD=0x%02X\r\n",
+                   fl0 & 0xF0, pu0 & 0xF0, pd0 & 0xF0, fl1, pu1, pd1);
+        for (int b = 4; b < 8; b++) {
+            int f = (fl0 >> b) & 1, u = (pu0 >> b) & 1, d = (pd0 >> b) & 1;
+            const char *st = (u == 1 && d == 1) ? "KEO CAO NGOAI (3V3/PU)" :
+                             (u == 0 && d == 0) ? "KEO THAP NGOAI (GND/LO)" : "THA NOI (HI-Z)";
+            LOG_DIRECT("  P0_%d (Pin %d): FL=%d PU=%d PD=%d -> %s\r\n", b, b + 1, f, u, d, st);
+        }
+        for (int b = 0; b < 8; b++) {
+            int f = (fl1 >> b) & 1, u = (pu1 >> b) & 1, d = (pd1 >> b) & 1;
+            const char *st = (u == 1 && d == 1) ? "KEO CAO NGOAI (3V3/PU)" :
+                             (u == 0 && d == 0) ? "KEO THAP NGOAI (GND/LO)" : "THA NOI (HI-Z)";
+            LOG_DIRECT("  P1_%d (Pin %d): FL=%d PU=%d PD=%d -> %s\r\n", b, b + 10, f, u, d, st);
+        }
+
+        // Khoi phuc lai trang thai an toan nhu cu (tat pull, OUTPUT HIGH)
+        i2c_write_byte(0x46, 0x00);
+        i2c_write_byte(0x47, 0x00);
+        i2c_write_byte(0x02, s_port0_state);
+        i2c_write_byte(0x03, 0xFF);
+        i2c_write_byte(0x06, 0x00);
+        i2c_write_byte(0x07, 0x00);
+    }
+
+    // 3. Kiem tra nhanh 4 chan GPIO trong tren ESP32-C3 (GPIO 2, 3, 4, 10)
+    const gpio_num_t spares[4] = {GPIO_NUM_2, GPIO_NUM_3, GPIO_NUM_4, GPIO_NUM_10};
+    for (int i = 0; i < 4; i++) {
+        gpio_reset_pin(spares[i]);
+        gpio_set_direction(spares[i], GPIO_MODE_INPUT);
+        gpio_set_pull_mode(spares[i], GPIO_PULLUP_ONLY);
+        delay_us(50);
+        int u = gpio_get_level(spares[i]);
+        gpio_set_pull_mode(spares[i], GPIO_PULLDOWN_ONLY);
+        delay_us(50);
+        int d = gpio_get_level(spares[i]);
+        gpio_set_pull_mode(spares[i], GPIO_FLOATING);
+        const char *st = (u == 1 && d == 1) ? "KEO CAO NGOAI" :
+                         (u == 0 && d == 0) ? "KEO THAP NGOAI" : "THA NOI";
+        LOG_DIRECT("  ESP32 GPIO %d: PU=%d PD=%d -> %s\r\n", (int)spares[i], u, d, st);
+    }
+    LOG_DIRECT("============================================================================\r\n\r\n");
 }
 
 // ============================================================================
@@ -1237,6 +1403,9 @@ static const uint16_t ALIEN_EYES_BMP[16] = {
 #endif
 
 #if AUDIO_ALIEN_VOICE_TEST
+        if (round == 0) {
+            probe_3axis_sensor();
+        }
         round++;
         LOG_DIRECT("\r\n>>> VONG %lu: XIN CHAO + HIEN & DOC DU SO 0-9 VA CHU A-Z (Muc 2: OUT=0x1A -6dB) <<<\r\n", (unsigned long)round);
 
