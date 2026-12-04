@@ -20,7 +20,7 @@
 #include "esp_log.h"
 #include "esp_rom_sys.h"
 #include "font16x16.h"
-#include "alien_voice.h"
+#include "voice_bank.h"
 
 // --- CẤU HÌNH CHÂN SPI CHO HT16D35A ---
 #define PIN_CLK         GPIO_NUM_1
@@ -469,13 +469,13 @@ static bool init_es8388(void) {
     es8388_write_reg(0x29, 0x38); // DACCONTROL19: LD2RO=0, LI2RO=0
     es8388_write_reg(0x2A, 0x90); // DACCONTROL20: RD2RO=1, RI2RO=0
 
-    // 6. Co dinh Digital 0dB & Analog Output -12dB (0x16) an toan cho PAM8403 (+24dB @ 3.2V)
+    // 6. Co dinh Digital 0dB & Analog Output -6dB (0x1A = Muc 2 da chot sach tieng tren PAM8403 5V)
     es8388_write_reg(0x1A, 0x00); // LDACVOL = 0dB
     es8388_write_reg(0x1B, 0x00); // RDACVOL = 0dB
-    es8388_write_reg(0x2E, 0x16); // LOUT1VOL = -12dB
-    es8388_write_reg(0x2F, 0x16); // ROUT1VOL = -12dB
-    es8388_write_reg(0x30, 0x16); // LOUT2VOL = -12dB
-    es8388_write_reg(0x31, 0x16); // ROUT2VOL = -12dB
+    es8388_write_reg(0x2E, 0x1A); // LOUT1VOL = -6dB (Muc 2)
+    es8388_write_reg(0x2F, 0x1A); // ROUT1VOL = -6dB (Muc 2)
+    es8388_write_reg(0x30, 0x1A); // LOUT2VOL = -6dB (Muc 2)
+    es8388_write_reg(0x31, 0x1A); // ROUT2VOL = -6dB (Muc 2)
 
     // 7. Khoi dong State Machine, cho tu VMID on dinh 180ms roi moi mo DAC/OUT & Soft-Unmute
     es8388_write_reg(0x02, 0x00); // Power UP DAC Vref, DLL/clock & State Machine
@@ -778,35 +778,110 @@ static void play_fire_crackles(void) {
     }
 }
 
-static void play_alien_voice(void) {
-    if (!s_tx_handle) return;
-    // Phat PCM 24kHz mono noi suy tuyen tinh 2x len 48kHz stereo cho ES8388
-    int16_t buf[128 * 2];
-    int pos = 0;
-    while (pos < ALIEN_VOICE_SAMPLES) {
-        int src_chunk = ALIEN_VOICE_SAMPLES - pos;
-        if (src_chunk > 64) src_chunk = 64;
-        for (int i = 0; i < src_chunk; i++) {
-            int idx = pos + i;
-            int16_t s0 = ALIEN_VOICE_PCM[idx];
-            int16_t s1 = (idx + 1 < ALIEN_VOICE_SAMPLES) ? ALIEN_VOICE_PCM[idx + 1] : 0;
-            int16_t mid = (int16_t)(((int32_t)s0 + (int32_t)s1) / 2);
+static const int8_t IMA_INDEX_TABLE[16] = {
+    -1, -1, -1, -1, 2, 4, 6, 8,
+    -1, -1, -1, -1, 2, 4, 6, 8
+};
 
-            int out_i = i * 2;
-            buf[out_i * 2]       = s0;
-            buf[out_i * 2 + 1]   = s0;
-            buf[(out_i + 1) * 2] = mid;
-            buf[(out_i + 1) * 2 + 1] = mid;
+static const int16_t IMA_STEP_TABLE[89] = {
+    7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45,
+    50, 55, 60, 66, 73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307,
+    337, 371, 408, 449, 494, 544, 598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066,
+    2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899,
+    15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767
+};
+
+#define VOICE_VOL_Q10 631 // 30000 * 631 / 1024 = 18486 (khop Muc 2: OUT=0x1A -6dB)
+
+static void play_voice_clip(int clip_idx, int32_t vol_q10 = VOICE_VOL_Q10) {
+    if (!s_tx_handle || clip_idx < 0 || clip_idx >= VOICE_CLIP_COUNT) return;
+    const uint8_t *src = &VOICE_BANK_ADPCM[VOICE_CLIPS[clip_idx].offset];
+    uint32_t total_samples = VOICE_CLIPS[clip_idx].num_samples;
+    if (total_samples == 0) return;
+
+    int32_t pred = 0;
+    int32_t idx = 0;
+    int16_t prev_s = 0;
+    bool have_prev = false;
+
+    int16_t buf[128 * 2];
+    int out_frames = 0;
+
+    for (uint32_t s = 0; s < total_samples; s++) {
+        uint8_t byte_val = src[s >> 1];
+        uint8_t code = (s & 1U) ? ((byte_val >> 4) & 0x0F) : (byte_val & 0x0F);
+
+        int32_t step = IMA_STEP_TABLE[idx];
+        int32_t vpdiff = step >> 3;
+        if (code & 4) vpdiff += step;
+        if (code & 2) vpdiff += step >> 1;
+        if (code & 1) vpdiff += step >> 2;
+        if (code & 8) pred -= vpdiff;
+        else          pred += vpdiff;
+        if (pred > 32767) pred = 32767;
+        else if (pred < -32768) pred = -32768;
+
+        idx += IMA_INDEX_TABLE[code];
+        if (idx < 0) idx = 0;
+        else if (idx > 88) idx = 88;
+
+        int32_t scaled = (pred * vol_q10) >> 10;
+        if (scaled > 32767) scaled = 32767;
+        else if (scaled < -32768) scaled = -32768;
+        int16_t cur_s = (int16_t)scaled;
+
+        if (!have_prev) {
+            prev_s = cur_s;
+            have_prev = true;
+            continue;
         }
-        size_t written = 0;
-        esp_err_t werr = i2s_channel_write(s_tx_handle, buf, (src_chunk * 2) * sizeof(int16_t) * 2, &written, 1000);
-        if (werr != ESP_OK) {
-            LOG_DIRECT("[AUDIO] Loi I2S write (alien): %s\r\n", esp_err_to_name(werr));
-            break;
+
+        // Noi suy tuyen tinh 2x (24kHz -> 48kHz)
+        int16_t mid = (int16_t)(((int32_t)prev_s + (int32_t)cur_s) >> 1);
+        buf[out_frames * 2]     = prev_s;
+        buf[out_frames * 2 + 1] = prev_s;
+        out_frames++;
+        buf[out_frames * 2]     = mid;
+        buf[out_frames * 2 + 1] = mid;
+        out_frames++;
+        prev_s = cur_s;
+
+        if (out_frames >= 128) {
+            size_t written = 0;
+            esp_err_t werr = i2s_channel_write(s_tx_handle, buf, out_frames * sizeof(int16_t) * 2, &written, 1000);
+            if (werr != ESP_OK) {
+                LOG_DIRECT("[AUDIO] Loi I2S write (voice #%d): %s\r\n", clip_idx, esp_err_to_name(werr));
+                return;
+            }
+            out_frames = 0;
         }
-        pos += src_chunk;
     }
-    play_silence(30);
+
+    if (have_prev) {
+        if (out_frames + 2 > 128) {
+            size_t written = 0;
+            i2s_channel_write(s_tx_handle, buf, out_frames * sizeof(int16_t) * 2, &written, 1000);
+            out_frames = 0;
+        }
+        int16_t tail = (int16_t)((int32_t)prev_s >> 1);
+        buf[out_frames * 2]     = prev_s;
+        buf[out_frames * 2 + 1] = prev_s;
+        out_frames++;
+        buf[out_frames * 2]     = tail;
+        buf[out_frames * 2 + 1] = tail;
+        out_frames++;
+    }
+    if (out_frames > 0) {
+        size_t written = 0;
+        i2s_channel_write(s_tx_handle, buf, out_frames * sizeof(int16_t) * 2, &written, 1000);
+    }
+    play_silence(25);
+}
+
+static inline void play_char_voice(char c) {
+    if (c >= '0' && c <= '9')      play_voice_clip(c - '0');
+    else if (c >= 'A' && c <= 'Z') play_voice_clip(c - 'A' + 10);
+    else if (c >= 'a' && c <= 'z') play_voice_clip(c - 'a' + 10);
 }
 
 static void audio_task(void *pvParameters) {
@@ -1193,45 +1268,56 @@ static const uint16_t ALIEN_EYES_BMP[16] = {
 
 #if AUDIO_ALIEN_VOICE_TEST
         round++;
-        LOG_DIRECT("\r\n>>> VONG %lu: DO 4 MUC AM LUONG TREN NGUON PAM8403 5V (-9dB -> 0dB) <<<\r\n", (unsigned long)round);
+        LOG_DIRECT("\r\n>>> VONG %lu: XIN CHAO + HIEN & DOC DU SO 0-9 VA CHU A-Z (Muc 2: OUT=0x1A -6dB) <<<\r\n", (unsigned long)round);
 
-        // Nhay mat Alien 700ms bao hieu bat dau chu ky 1 -> 2 -> 3 -> 4
+        static const bool PALETTE[7][3] = {
+            {true,  false, false}, // Do
+            {false, true,  false}, // Xanh la
+            {false, false, true},  // Xanh duong
+            {true,  true,  false}, // Vang
+            {false, true,  true},  // Xanh ngoc
+            {true,  false, true},  // Hong
+            {true,  true,  true},  // Trang
+        };
+
+        // 1. Cau Xin chao + mat Alien xanh la / mat xanh duong
         fb_clear();
         draw_bitmap(ALIEN_HEAD_BMP, false, true, false);
         draw_bitmap(ALIEN_EYES_BMP, false, false, true);
         fb_render();
-        vTaskDelay(pdMS_TO_TICKS(700));
+        LOG_DIRECT("[VOICE] Cau chao: \"Xin chao, toi la nguoi ngoai hanh tinh\"\r\n");
+        play_voice_clip(VOICE_IDX_GREETING);
+        vTaskDelay(pdMS_TO_TICKS(500));
 
-        struct VolStep {
-            char label;
-            bool r, g, b;
-            uint8_t out_reg;
-            const char *db_str;
-        };
-        static const VolStep steps[4] = {
-            {'1', false, true,  false, 0x18, "-9 dB (Xanh la)"},
-            {'2', true,  true,  false, 0x1A, "-6 dB (Vang)"},
-            {'3', false, true,  true,  0x1C, "-3 dB (Xanh ngoc)"},
-            {'4', true,  false, false, 0x1E, "0 dB MAX (Do)"},
-        };
-
-        for (int s = 0; s < 4; s++) {
+        // 2. Hien & doc du 10 chu so 0 -> 9
+        LOG_DIRECT("[VOICE] Bat dau doc & hien thi so 0 -> 9...\r\n");
+        for (int d = 0; d <= 9; d++) {
+            char ch = (char)('0' + d);
+            const bool *col = PALETTE[d % 7];
             fb_clear();
-            draw_char(steps[s].label, steps[s].r, steps[s].g, steps[s].b);
+            draw_char(ch, col[0], col[1], col[2]);
             fb_render();
+            LOG_DIRECT("[VOICE] So '%c'\r\n", ch);
+            play_char_voice(ch);
+            vTaskDelay(pdMS_TO_TICKS(180));
+        }
+        vTaskDelay(pdMS_TO_TICKS(450));
 
-            play_silence(30);
-            vTaskDelay(pdMS_TO_TICKS(30));
-            es8388_set_out_vol(steps[s].out_reg);
-            vTaskDelay(pdMS_TO_TICKS(40));
-
-            LOG_DIRECT("[TEST 5V] Muc %c [%s]: OUT=0x%02X -> Phat \"Xin chao, toi la nguoi ngoai hanh tinh\"...\r\n",
-                       steps[s].label, steps[s].db_str, steps[s].out_reg);
-            play_alien_voice();
-            vTaskDelay(pdMS_TO_TICKS(900));
+        // 3. Hien & doc du 26 chu cai A -> Z
+        LOG_DIRECT("[VOICE] Bat dau doc & hien thi chu A -> Z...\r\n");
+        for (int k = 0; k < 26; k++) {
+            char ch = (char)('A' + k);
+            const bool *col = PALETTE[k % 7];
+            fb_clear();
+            draw_char(ch, col[0], col[1], col[2]);
+            fb_render();
+            LOG_DIRECT("[VOICE] Chu '%c'\r\n", ch);
+            play_char_voice(ch);
+            vTaskDelay(pdMS_TO_TICKS(180));
         }
 
-        check_es8388_health("After4Levels");
+        check_es8388_health("AfterAlphaNum");
+        vTaskDelay(pdMS_TO_TICKS(1000));
 #elif AUDIO_NOTE_TEST_ONLY
         if (round == 0) {
             fb_clear();
