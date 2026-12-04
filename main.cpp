@@ -105,6 +105,22 @@ static esp_err_t i2c_read_reg_dev(uint8_t dev_addr, uint8_t reg, uint8_t *val) {
     return err;
 }
 
+static esp_err_t i2c_write_reg_dev(uint8_t dev_addr, uint8_t reg, uint8_t val) {
+    if (!i2c_lock()) return ESP_ERR_TIMEOUT;
+    uint8_t buf[2] = {reg, val};
+    esp_err_t err = i2c_master_write_to_device(I2C_PORT_NUM, dev_addr, buf, 2, pdMS_TO_TICKS(40));
+    i2c_unlock();
+    return err;
+}
+
+static esp_err_t i2c_read_bytes_dev(uint8_t dev_addr, uint8_t reg, uint8_t *buf, size_t len) {
+    if (!buf || len == 0) return ESP_FAIL;
+    if (!i2c_lock()) return ESP_ERR_TIMEOUT;
+    esp_err_t err = i2c_master_write_read_device(I2C_PORT_NUM, dev_addr, &reg, 1, buf, len, pdMS_TO_TICKS(40));
+    i2c_unlock();
+    return err;
+}
+
 static esp_err_t pi4ioe_read_byte(uint8_t reg, uint8_t *val) {
     if (!s_i2c_ready || !val) return ESP_FAIL;
     return i2c_read_reg_dev(s_i2c_addr, reg, val);
@@ -502,6 +518,130 @@ static void probe_3axis_sensor(void) {
         LOG_DIRECT("  ESP32 GPIO %d: PU=%d PD=%d -> %s\r\n", (int)spares[i], u, d, st);
     }
     LOG_DIRECT("============================================================================\r\n\r\n");
+}
+
+// ============================================================================
+// DRIVER CAM BIEN GIA TOC 3 TRUC LIS3DH / LIS2DH12 (@ 0x18) + DO CHAN INT/NUT
+// ============================================================================
+static uint8_t s_lis3dh_addr = 0x18;
+static bool s_lis3dh_ready = false;
+
+static int32_t isqrt32(int64_t n) {
+    if (n <= 0) return 0;
+    int64_t x = n;
+    int64_t y = (x + 1) >> 1;
+    while (y < x) {
+        x = y;
+        y = (x + n / x) >> 1;
+    }
+    return (int32_t)x;
+}
+
+static bool lis3dh_init_and_probe_int(void) {
+    s_lis3dh_ready = false;
+    uint8_t who = 0;
+    if (i2c_read_reg_dev(0x18, 0x0F, &who) == ESP_OK && who == 0x33) {
+        s_lis3dh_addr = 0x18;
+    } else if (i2c_read_reg_dev(0x19, 0x0F, &who) == ESP_OK && who == 0x33) {
+        s_lis3dh_addr = 0x19;
+    } else {
+        LOG_DIRECT("[LIS3DH] Khong tim thay cam bien 3 truc (0x18/0x19, WHO=0x%02X)!\r\n", who);
+        return false;
+    }
+
+    // Cau hinh LIS3DH/LIS2DH12: ODR=100Hz, X/Y/Z ON, BDU=1, +/-2g, High-Res (12-bit)
+    i2c_write_reg_dev(s_lis3dh_addr, 0x20, 0x57); // CTRL_REG1: 100Hz, Normal/HR, XYZ enable
+    i2c_write_reg_dev(s_lis3dh_addr, 0x21, 0x00); // CTRL_REG2: HPF off
+    i2c_write_reg_dev(s_lis3dh_addr, 0x22, 0x00); // CTRL_REG3: INT1 disable
+    i2c_write_reg_dev(s_lis3dh_addr, 0x23, 0x88); // CTRL_REG4: BDU=1, FS=+/-2g, HR=1
+    i2c_write_reg_dev(s_lis3dh_addr, 0x24, 0x00); // CTRL_REG5
+    i2c_write_reg_dev(s_lis3dh_addr, 0x25, 0x00); // CTRL_REG6: INT_POLARITY=0 (active-HIGH, idle=0)
+    vTaskDelay(pdMS_TO_TICKS(15));
+
+    // Do chinh xac chan nao noi vao INT1/INT2 cua LIS3DH bang cach dao cuc tinh CTRL_REG6 bit 1 (0x02)
+    if (s_i2c_ready) {
+        // Giu P0_0..P0_3 lam OUTPUT (CS1..CS4 LED), P0_4..P0_7 & P1_0..P1_7 lam INPUT
+        i2c_write_byte(0x06, 0xF0);
+        i2c_write_byte(0x07, 0xFF);
+        // Bat pull-down noi nhe de chan tha noi giu muc 0 on dinh khi thu dao cuc INT
+        i2c_write_byte(0x48, 0x00);
+        i2c_write_byte(0x49, 0x00);
+        i2c_write_byte(0x46, 0xF0);
+        i2c_write_byte(0x47, 0xFF);
+        gpio_set_direction(GPIO_NUM_2, GPIO_MODE_INPUT);
+        gpio_set_pull_mode(GPIO_NUM_2, GPIO_FLOATING);
+        vTaskDelay(pdMS_TO_TICKS(10));
+
+        uint8_t p0_hi = 0, p1_hi = 0, p0_lo = 0, p1_lo = 0;
+        pi4ioe_read_byte(0x00, &p0_hi);
+        pi4ioe_read_byte(0x01, &p1_hi);
+        int g2_hi = gpio_get_level(GPIO_NUM_2);
+
+        // Dao INT_POLARITY -> Active-LOW (idle nhay tu 0 len 1 tren chan INT1/INT2!)
+        i2c_write_reg_dev(s_lis3dh_addr, 0x25, 0x02);
+        vTaskDelay(pdMS_TO_TICKS(10));
+        pi4ioe_read_byte(0x00, &p0_lo);
+        pi4ioe_read_byte(0x01, &p1_lo);
+        int g2_lo = gpio_get_level(GPIO_NUM_2);
+
+        // Tra lai INT_POLARITY=0 (active-HIGH)
+        i2c_write_reg_dev(s_lis3dh_addr, 0x25, 0x00);
+
+        uint8_t diff0 = (p0_hi ^ p0_lo) & 0xF0;
+        uint8_t diff1 = (p1_hi ^ p1_lo);
+        int int_hits = 0;
+        LOG_DIRECT("[LIS3DH INT Test] P0: %02X->%02X (diff=%02X) | P1: %02X->%02X (diff=%02X) | GPIO2: %d->%d\r\n",
+                   p0_hi & 0xF0, p0_lo & 0xF0, diff0, p1_hi, p1_lo, diff1, g2_hi, g2_lo);
+        for (int b = 4; b < 8; b++) {
+            if (diff0 & (1 << b)) {
+                LOG_DIRECT("  >>> PHAT HIEN CHAN INT CAM BIEN 3 TRUC: PI4IOE P0_%d (Pin %d) (%d->%d) <<<\r\n",
+                           b, b + 1, (p0_hi >> b) & 1, (p0_lo >> b) & 1);
+                int_hits++;
+            }
+        }
+        for (int b = 0; b < 8; b++) {
+            if (diff1 & (1 << b)) {
+                LOG_DIRECT("  >>> PHAT HIEN CHAN INT CAM BIEN 3 TRUC: PI4IOE P1_%d (Pin %d) (%d->%d) <<<\r\n",
+                           b, b + 10, (p1_hi >> b) & 1, (p1_lo >> b) & 1);
+                int_hits++;
+            }
+        }
+        if (g2_hi != g2_lo) {
+            LOG_DIRECT("  >>> PHAT HIEN CHAN INT CAM BIEN 3 TRUC: ESP32 GPIO 2 (%d->%d) <<<\r\n", g2_hi, g2_lo);
+            int_hits++;
+        }
+        if (int_hits == 0) {
+            LOG_DIRECT("  [LIS3DH INT Test] Khong thay chan nao doi muc khi dao CTRL_REG6 (INT co the de trong hoac qua dien tro).\r\n");
+        }
+
+        // Giu che do INPUT theo doi nut nhan/tin hieu: chi bat pull-down nhe tren cac chan tha noi (P0_5..7, P1_3, P1_6, P1_7)
+        i2c_write_byte(0x48, 0x00);
+        i2c_write_byte(0x49, 0x00);
+        i2c_write_byte(0x46, 0xE0); // Pull-down tren P0_5, P0_6, P0_7 (P0_4 khong keo de doc tin hieu ngoai)
+        i2c_write_byte(0x47, 0xC8); // Pull-down tren P1_3, P1_6, P1_7 (P1_0,1,2,4,5 doc nguyen ban)
+    }
+
+    s_lis3dh_ready = true;
+    LOG_DIRECT("[LIS3DH] Khoi tao thanh cong @ 0x%02X (WHO=0x%02X, 100Hz, +/-2g, HR=12bit)!\r\n", s_lis3dh_addr, who);
+    return true;
+}
+
+static bool lis3dh_read_xyz_mg(int16_t *x_mg, int16_t *y_mg, int16_t *z_mg, uint8_t raw6_out[6]) {
+    if (!s_lis3dh_ready) return false;
+    uint8_t buf[6] = {0};
+    // 0x28 | 0x80 = 0xA8: doc lien tiep 6 byte OUT_X_L..OUT_Z_H (auto-increment)
+    if (i2c_read_bytes_dev(s_lis3dh_addr, 0xA8, buf, 6) != ESP_OK) return false;
+    if (raw6_out) memcpy(raw6_out, buf, 6);
+
+    int16_t rx = (int16_t)((uint16_t)buf[0] | ((uint16_t)buf[1] << 8));
+    int16_t ry = (int16_t)((uint16_t)buf[2] | ((uint16_t)buf[3] << 8));
+    int16_t rz = (int16_t)((uint16_t)buf[4] | ((uint16_t)buf[5] << 8));
+
+    // Chuyen sang milligravity (1g = 16384 LSB o dai +/-2g cho ca 12-bit LIS3DH/LIS2DH12 & 8-bit LIS2DE12)
+    if (x_mg) *x_mg = (int16_t)(((int32_t)rx * 1000) / 16384);
+    if (y_mg) *y_mg = (int16_t)(((int32_t)ry * 1000) / 16384);
+    if (z_mg) *z_mg = (int16_t)(((int32_t)rz * 1000) / 16384);
+    return true;
 }
 
 // ============================================================================
@@ -1398,13 +1538,113 @@ static void display_task(void *pvParameters) {
             fb_render();
             LOG_DIRECT("[BOOT] Hien & doc so '1' khi khoi dong (Muc 2: OUT=0x1A -6dB)...\r\n");
             play_char_voice('1');
-            vTaskDelay(pdMS_TO_TICKS(300));
+            vTaskDelay(pdMS_TO_TICKS(250));
             check_es8388_health("BootSound1");
+
+            probe_3axis_sensor();
+            lis3dh_init_and_probe_int();
         }
         round++;
-        LOG_DIRECT("\r\n>>> QUET CAM BIEN 3 TRUC & CHAN PI4IOE (LAN %lu) <<<\r\n", (unsigned long)round);
-        probe_3axis_sensor();
-        vTaskDelay(pdMS_TO_TICKS(5000));
+
+        if (s_lis3dh_ready) {
+            static uint8_t prev_p0 = 0xFF, prev_p1 = 0xFF;
+            static int prev_g2 = -1;
+            static uint32_t frame_cnt = 0;
+
+            int16_t x_mg = 0, y_mg = 0, z_mg = 0;
+            uint8_t raw6[6] = {0};
+            if (lis3dh_read_xyz_mg(&x_mg, &y_mg, &z_mg, raw6)) {
+                int32_t mag = isqrt32((int64_t)x_mg * x_mg + (int64_t)y_mg * y_mg + (int64_t)z_mg * z_mg);
+                int ax = abs((int)x_mg), ay = abs((int)y_mg);
+                bool is_shake = (abs((int)(mag - 1000)) > 450);
+                bool is_flat  = (ax < 180 && ay < 180);
+                bool is_steep = (ax > 650 || ay > 650);
+
+                // Ve thuy binh / qua bong 2x2 lan theo do nghieng tren ma tran 16x16
+                int bx = 7 + (x_mg * 7) / 800;
+                int by = 7 + (y_mg * 7) / 800;
+                if (bx < 0) bx = 0; else if (bx > 14) bx = 14;
+                if (by < 0) by = 0; else if (by > 14) by = 14;
+
+                fb_clear();
+                // 4 diem moc goc xanh duong + tam khung
+                draw_pixel(0, 0, false, false, true);
+                draw_pixel(15, 0, false, false, true);
+                draw_pixel(0, 15, false, false, true);
+                draw_pixel(15, 15, false, false, true);
+                draw_pixel(7, 7, false, false, true);
+                draw_pixel(8, 8, false, false, true);
+
+                // Mau bong 2x2: Xanh la = phang, Vang = nghieng, Do = nghieng manh / lac
+                bool br = is_shake || is_steep || !is_flat;
+                bool bg = !is_shake && !is_steep;
+                bool bb = false;
+                if (is_shake) { br = true; bg = false; bb = true; } // Hong tim khi lac manh
+
+                draw_pixel(bx,     by,     br, bg, bb);
+                draw_pixel(bx + 1, by,     br, bg, bb);
+                draw_pixel(bx,     by + 1, br, bg, bb);
+                draw_pixel(bx + 1, by + 1, br, bg, bb);
+                fb_render();
+
+                // Theo doi thay doi muc logic tren PI4IOE5V6416 & ESP32 GPIO 2 (phat hien nut nhan / INT)
+                uint8_t cur_p0 = 0, cur_p1 = 0;
+                pi4ioe_read_byte(0x00, &cur_p0);
+                pi4ioe_read_byte(0x01, &cur_p1);
+                cur_p0 &= 0xF0;
+                int cur_g2 = gpio_get_level(GPIO_NUM_2);
+
+                if (prev_g2 == -1) {
+                    prev_p0 = cur_p0;
+                    prev_p1 = cur_p1;
+                    prev_g2 = cur_g2;
+                    LOG_DIRECT("[PIN WATCH] Bat dau theo doi PI4IOE (P0=0x%02X P1=0x%02X) & GPIO2=%d (bam nut hoac lac mach de kiem tra)\r\n",
+                               cur_p0, cur_p1, cur_g2);
+                } else {
+                    uint8_t d0 = cur_p0 ^ prev_p0;
+                    uint8_t d1 = cur_p1 ^ prev_p1;
+                    for (int b = 4; b < 8; b++) {
+                        if (d0 & (1 << b)) {
+                            LOG_DIRECT("[PIN CHANGE] PI4IOE P0_%d (Pin %d): %d -> %d\r\n",
+                                       b, b + 1, (prev_p0 >> b) & 1, (cur_p0 >> b) & 1);
+                        }
+                    }
+                    for (int b = 0; b < 8; b++) {
+                        if (d1 & (1 << b)) {
+                            LOG_DIRECT("[PIN CHANGE] PI4IOE P1_%d (Pin %d): %d -> %d\r\n",
+                                       b, b + 10, (prev_p1 >> b) & 1, (cur_p1 >> b) & 1);
+                        }
+                    }
+                    if (cur_g2 != prev_g2) {
+                        LOG_DIRECT("[PIN CHANGE] ESP32 GPIO 2: %d -> %d\r\n", prev_g2, cur_g2);
+                    }
+                    prev_p0 = cur_p0;
+                    prev_p1 = cur_p1;
+                    prev_g2 = cur_g2;
+                }
+
+                // In toa do X/Y/Z moi ~400ms (hoac ngay lap tuc khi lac manh)
+                if ((frame_cnt % 8 == 0) || is_shake) {
+                    const char *dir = is_shake ? "LAC!" :
+                                      (is_flat ? (z_mg < -500 ? "UP NGUOC" : "PHANG") :
+                                      (ax >= ay ? (x_mg > 0 ? "NGHIENG +X" : "NGHIENG -X")
+                                                : (y_mg > 0 ? "NGHIENG +Y" : "NGHIENG -Y")));
+                    if (frame_cnt == 0) {
+                        LOG_DIRECT("[3AXIS] X=%+5dmg Y=%+5dmg Z=%+5dmg | G=%4ldmg | Ball=(%2d,%2d) | %-10s | RAW=%02X %02X %02X %02X %02X %02X\r\n",
+                                   x_mg, y_mg, z_mg, (long)mag, bx, by, dir,
+                                   raw6[0], raw6[1], raw6[2], raw6[3], raw6[4], raw6[5]);
+                    } else {
+                        LOG_DIRECT("[3AXIS] X=%+5dmg Y=%+5dmg Z=%+5dmg | G=%4ldmg | Ball=(%2d,%2d) | %s\r\n",
+                                   x_mg, y_mg, z_mg, (long)mag, bx, by, dir);
+                    }
+                }
+                frame_cnt++;
+            }
+            vTaskDelay(pdMS_TO_TICKS(50));
+        } else {
+            vTaskDelay(pdMS_TO_TICKS(2000));
+            lis3dh_init_and_probe_int();
+        }
 #elif AUDIO_NOTE_TEST_ONLY
         if (round == 0) {
             fb_clear();
