@@ -1630,12 +1630,12 @@ static void display_task(void *pvParameters) {
                                       (ax >= ay ? (x_mg > 0 ? "NGHIENG +X" : "NGHIENG -X")
                                                 : (y_mg > 0 ? "NGHIENG +Y" : "NGHIENG -Y")));
                     if (frame_cnt == 0) {
-                        LOG_DIRECT("[3AXIS] X=%+5dmg Y=%+5dmg Z=%+5dmg | G=%4ldmg | Ball=(%2d,%2d) | %-10s | RAW=%02X %02X %02X %02X %02X %02X\r\n",
-                                   x_mg, y_mg, z_mg, (long)mag, bx, by, dir,
+                        LOG_DIRECT("[3AXIS] X=%5dmg Y=%5dmg Z=%5dmg | G=%4ldmg | Ball=(%2d,%2d) | %s | RAW=%02X %02X %02X %02X %02X %02X\r\n",
+                                   (int)x_mg, (int)y_mg, (int)z_mg, (long)mag, bx, by, dir,
                                    raw6[0], raw6[1], raw6[2], raw6[3], raw6[4], raw6[5]);
                     } else {
-                        LOG_DIRECT("[3AXIS] X=%+5dmg Y=%+5dmg Z=%+5dmg | G=%4ldmg | Ball=(%2d,%2d) | %s\r\n",
-                                   x_mg, y_mg, z_mg, (long)mag, bx, by, dir);
+                        LOG_DIRECT("[3AXIS] X=%5dmg Y=%5dmg Z=%5dmg | G=%4ldmg | Ball=(%2d,%2d) | %s\r\n",
+                                   (int)x_mg, (int)y_mg, (int)z_mg, (long)mag, bx, by, dir);
                     }
                 }
                 frame_cnt++;
