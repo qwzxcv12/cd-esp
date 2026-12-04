@@ -351,8 +351,8 @@ static bool init_i2s(void) {
     gpio_reset_pin(PIN_I2S_WS);
 
     i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_AUTO, I2S_ROLE_MASTER);
-    chan_cfg.dma_desc_num = 6;
-    chan_cfg.dma_frame_num = 128;
+    chan_cfg.dma_desc_num = 8;
+    chan_cfg.dma_frame_num = 256;
     chan_cfg.auto_clear = true;
     esp_err_t ret = i2s_new_channel(&chan_cfg, &s_tx_handle, NULL);
     if (ret != ESP_OK) {
@@ -386,7 +386,7 @@ static bool init_i2s(void) {
     int16_t zeros[256] = {0};
     size_t preloaded = sizeof(zeros);
     int preload_cnt = 0;
-    while (preloaded == sizeof(zeros) && preload_cnt < 16) {
+    while (preloaded == sizeof(zeros) && preload_cnt < 24) {
         if (i2s_channel_preload_data(s_tx_handle, zeros, sizeof(zeros), &preloaded) != ESP_OK) break;
         preload_cnt++;
     }
@@ -778,29 +778,14 @@ static void play_fire_crackles(void) {
     }
 }
 
-static const int8_t IMA_INDEX_TABLE[16] = {
-    -1, -1, -1, -1, 2, 4, 6, 8,
-    -1, -1, -1, -1, 2, 4, 6, 8
-};
-
-static const int16_t IMA_STEP_TABLE[89] = {
-    7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45,
-    50, 55, 60, 66, 73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307,
-    337, 371, 408, 449, 494, 544, 598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066,
-    2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899,
-    15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767
-};
-
 #define VOICE_VOL_Q10 631 // 30000 * 631 / 1024 = 18486 (khop Muc 2: OUT=0x1A -6dB)
 
 static void play_voice_clip(int clip_idx, int32_t vol_q10 = VOICE_VOL_Q10) {
     if (!s_tx_handle || clip_idx < 0 || clip_idx >= VOICE_CLIP_COUNT) return;
-    const uint8_t *src = &VOICE_BANK_ADPCM[VOICE_CLIPS[clip_idx].offset];
+    const uint8_t *src = &VOICE_BANK_ULAW[VOICE_CLIPS[clip_idx].offset];
     uint32_t total_samples = VOICE_CLIPS[clip_idx].num_samples;
     if (total_samples == 0) return;
 
-    int32_t pred = 0;
-    int32_t idx = 0;
     int16_t prev_s = 0;
     bool have_prev = false;
 
@@ -808,24 +793,9 @@ static void play_voice_clip(int clip_idx, int32_t vol_q10 = VOICE_VOL_Q10) {
     int out_frames = 0;
 
     for (uint32_t s = 0; s < total_samples; s++) {
-        uint8_t byte_val = src[s >> 1];
-        uint8_t code = (s & 1U) ? ((byte_val >> 4) & 0x0F) : (byte_val & 0x0F);
-
-        int32_t step = IMA_STEP_TABLE[idx];
-        int32_t vpdiff = step >> 3;
-        if (code & 4) vpdiff += step;
-        if (code & 2) vpdiff += step >> 1;
-        if (code & 1) vpdiff += step >> 2;
-        if (code & 8) pred -= vpdiff;
-        else          pred += vpdiff;
-        if (pred > 32767) pred = 32767;
-        else if (pred < -32768) pred = -32768;
-
-        idx += IMA_INDEX_TABLE[code];
-        if (idx < 0) idx = 0;
-        else if (idx > 88) idx = 88;
-
-        int32_t scaled = (pred * vol_q10) >> 10;
+        // Giai ma truc tiep G.711 u-law 8-bit -> 16-bit PCM (khong du doan/step_index -> 0% gai "kit")
+        int32_t raw = ULAW_TO_PCM[src[s]];
+        int32_t scaled = (raw * vol_q10) >> 10;
         if (scaled > 32767) scaled = 32767;
         else if (scaled < -32768) scaled = -32768;
         int16_t cur_s = (int16_t)scaled;
@@ -875,7 +845,7 @@ static void play_voice_clip(int clip_idx, int32_t vol_q10 = VOICE_VOL_Q10) {
         size_t written = 0;
         i2s_channel_write(s_tx_handle, buf, out_frames * sizeof(int16_t) * 2, &written, 1000);
     }
-    play_silence(25);
+    play_silence(50);
 }
 
 static inline void play_char_voice(char c) {
