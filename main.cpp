@@ -20,6 +20,7 @@
 #include "esp_log.h"
 #include "esp_rom_sys.h"
 #include "font16x16.h"
+#include "alien_voice.h"
 
 // --- CẤU HÌNH CHÂN SPI CHO HT16D35A ---
 #define PIN_CLK         GPIO_NUM_1
@@ -32,6 +33,7 @@
 #define PIN_I2S_WS      GPIO_NUM_7
 #define I2S_SAMPLE_RATE 48000
 #define AUDIO_NOTE_TEST_ONLY 1
+#define AUDIO_ALIEN_VOICE_TEST 1
 
 // --- I2C BUS CHUNG (PI4IOE5V6416 & ES8388) ---
 #define I2C_PORT_NUM    I2C_NUM_0
@@ -765,6 +767,37 @@ static void play_fire_crackles(void) {
     }
 }
 
+static void play_alien_voice(void) {
+    if (!s_tx_handle) return;
+    // Phat PCM 24kHz mono noi suy tuyen tinh 2x len 48kHz stereo cho ES8388
+    int16_t buf[128 * 2];
+    int pos = 0;
+    while (pos < ALIEN_VOICE_SAMPLES) {
+        int src_chunk = ALIEN_VOICE_SAMPLES - pos;
+        if (src_chunk > 64) src_chunk = 64;
+        for (int i = 0; i < src_chunk; i++) {
+            int idx = pos + i;
+            int16_t s0 = ALIEN_VOICE_PCM[idx];
+            int16_t s1 = (idx + 1 < ALIEN_VOICE_SAMPLES) ? ALIEN_VOICE_PCM[idx + 1] : 0;
+            int16_t mid = (int16_t)(((int32_t)s0 + (int32_t)s1) / 2);
+
+            int out_i = i * 2;
+            buf[out_i * 2]       = s0;
+            buf[out_i * 2 + 1]   = s0;
+            buf[(out_i + 1) * 2] = mid;
+            buf[(out_i + 1) * 2 + 1] = mid;
+        }
+        size_t written = 0;
+        esp_err_t werr = i2s_channel_write(s_tx_handle, buf, (src_chunk * 2) * sizeof(int16_t) * 2, &written, 1000);
+        if (werr != ESP_OK) {
+            LOG_DIRECT("[AUDIO] Loi I2S write (alien): %s\r\n", esp_err_to_name(werr));
+            break;
+        }
+        pos += src_chunk;
+    }
+    play_silence(30);
+}
+
 static void audio_task(void *pvParameters) {
     sound_effect_t sfx;
     while (1) {
@@ -1136,7 +1169,36 @@ static void display_task(void *pvParameters) {
             }
         }
 
-#if AUDIO_NOTE_TEST_ONLY
+#if AUDIO_ALIEN_VOICE_TEST
+static const uint16_t ALIEN_HEAD_BMP[16] = {
+    0x07E0, 0x1FF8, 0x3FFC, 0x7FFE, 0x7FFE, 0x63C6, 0x63C6, 0x73CE,
+    0x3FFC, 0x3FFC, 0x1FF8, 0x1BD8, 0x07E0, 0x03C0, 0x0180, 0x0000
+};
+static const uint16_t ALIEN_EYES_BMP[16] = {
+    0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x1C38, 0x1C38, 0x0C30,
+    0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000
+};
+#endif
+
+#if AUDIO_ALIEN_VOICE_TEST
+        if (round == 0) {
+            fb_clear();
+            fb_render();
+            LOG_DIRECT("[ALIEN] LED TAT: Phat thu \"Xin chao, toi la nguoi ngoai hanh tinh\" (24kHz->48kHz, OUT=0x16)...\r\n");
+            play_alien_voice();
+            vTaskDelay(pdMS_TO_TICKS(800));
+        }
+
+        round++;
+        fb_clear();
+        draw_bitmap(ALIEN_HEAD_BMP, false, true, false); // Mat Alien xanh la
+        draw_bitmap(ALIEN_EYES_BMP, false, false, true); // Mat phat sang xanh duong
+        fb_render();
+        LOG_DIRECT("[ALIEN Vong %lu] Phat: \"Xin chao, toi la nguoi ngoai hanh tinh\"...\r\n", (unsigned long)round);
+        play_alien_voice();
+        vTaskDelay(pdMS_TO_TICKS(2500));
+        check_es8388_health("AfterAlienVoice");
+#elif AUDIO_NOTE_TEST_ONLY
         if (round == 0) {
             fb_clear();
             fb_render();
